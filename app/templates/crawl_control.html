@@ -218,7 +218,7 @@ let isCrawling = false;
 
 async function loadStatus() {
     try {
-        const response = await fetch('/api/crawl/status');
+        const response = await fetchWithAuth('/api/crawl/status');
         const data = await response.json();
         updateStatus(data);
         updateLogs(data.logs || []);

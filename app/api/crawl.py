@@ -20,6 +20,7 @@ from app.scheduler import (
     refresh_theme_capital,
 )
 from app.api.login import require_auth
+from app.utils import view_cache
 
 logger = logging.getLogger(__name__)
 
@@ -296,6 +297,12 @@ def _kick_daily_refresh(session: str = "close", domains: Optional[List[str]] = N
                 _daily_refresh_state["running"] = bool(_running_domains)
                 _daily_refresh_state["domains"] = sorted(_running_domains)
                 _daily_refresh_state["finished_at"] = datetime.now().isoformat()
+            # 本轮所有写入都已落库：把云库里残留的旧页面产物一次性清掉。
+            # 内存产物在每次写业务表时已精确失效，这里只负责冷启动恢复的正确性。
+            try:
+                view_cache.flush()
+            except Exception:  # noqa: BLE001 —— 缓存清理不影响抓取状态
+                pass
 
     threading.Thread(target=_worker, name="daily-refresh", daemon=True).start()
     return True

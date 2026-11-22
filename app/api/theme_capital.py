@@ -112,6 +112,10 @@ def _refresh_worker(date: Optional[str]) -> None:
             pass
         _refresh_state["finished_at"] = datetime.now().isoformat()
         _refresh_state["running"] = False
+        try:
+            view_cache.flush()
+        except Exception:  # noqa: BLE001
+            pass
         _refresh_lock.release()
 
 

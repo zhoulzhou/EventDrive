@@ -8,10 +8,11 @@ max-age，用户在窗口内会继续看到旧读数，还得解释「等一会�
 直接 304，跳过整页重算（builder 的 5~10 次查询）；数据变了才返回 200 全新响应。
 
 - `private`：登录态数据，禁止共享代理缓存。
-- ETag 由 view_key + schema 版本 + 数据指纹/快照构建时间组成，口径变更
-  （SCHEMA_VERSION +1）或抓取落库后必然变化，不会把旧页面钉死。
-- 任何异常由 view_cache.peek_stamp() 吞掉，ETag 退化成空指纹，最坏情况是
-  每次都返回 200，不影响正确性。
+- ETag 由 view_key + 产物格式版本 + **纯内存**的产物版本号组成，数据写入时
+  `invalidate_stamp_cache()` 会 bump 版本号，抓取落库后必然变化。生成 ETag
+  不再产生任何云库往返，也不会把旧页面钉死。
+- 计算产物失败时返回 status=error 且不落内存/云库，`apply_for` 会对错误响应
+  挂 no-store，避免 304 把失败页缓存住。
 
 浏览器 fetch 对条件请求会透明地把 304 还原成缓存的 200 响应，所以前端
 fetchWithAuth 的 `response.ok` 判断不用改。

@@ -53,18 +53,15 @@ else:
         print(f"⚠ 本地 SQLite 初始化失败（不阻断服务启动）: {exc}")
         logger.warning("本地 SQLite 初始化失败: %s", exc)
 
-# 指数预警:接口优先读 index/ CSV(按 mtime 缓存),CSV 可用时完全不碰数据库。
-# index_history 表退化为降级数据源,仅在 CSV 缺失时才检查/导入。
-# (原先靠 RELOAD_INDEX_DATA 环境变量触发重导,但发布工具注入不了环境变量,
-#  线上 CSV 更新后无法生效 —— 改成读 CSV 后换文件即自动生效。)
+# 指数预警：index/ 下 4 个 CSV 是**唯一数据源**（按 mtime 缓存，随发布进 git）。
+# 2026-11-22 降本：删掉「CSV 缺失就查 index_history 表」的降级分支。
+# pg_stat_user_tables 显示这张 2967 行的表被全表扫 525 次 / 累计 101 万行，
+# 而页面本来就不读它；保留降级只会在 CSV 偶尔缺失时制造一笔无谓的大扫描。
 if index_alarm.load_index_points_from_csv() is not None:
     print("✅ 指数预警数据源:index/ CSV(直接读取,按 mtime 缓存)")
 else:
-    print("⚠ 未读到 index/ CSV,降级使用 index_history 表")
-    if settings.RELOAD_INDEX_DATA:
-        index_alarm.reload_index_data()
-    elif not index_alarm.ensure_index_data_loaded():
-        print("⚠ 数据库中也无指数预警数据,该页面将为空")
+    print("⚠ 未读到 index/ CSV，指数预警页将为空；请检查 4 个 CSV 是否随发布上传")
+    logger.warning("index/ CSV 缺失：不再降级查 index_history 表（2026-11-22 降本）")
 
 # ---- 实例生命周期 ----
 # 云沙箱会被回收，进程随时可能被换成一个新实例。这里记下本进程的启动时刻：

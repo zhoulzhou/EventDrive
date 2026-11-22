@@ -99,6 +99,10 @@ def _kick_stock_temp_refresh() -> bool:
                 pass
             _refresh_status["running"] = False
             _refresh_status["finished_at"] = datetime.now().isoformat()
+            try:
+                view_cache.flush()
+            except Exception:  # noqa: BLE001
+                pass
 
     threading.Thread(target=_worker, name="stock-temp-refresh", daemon=True).start()
     return True

@@ -45,6 +45,30 @@ def _valid_points(rows) -> list:
     return out
 
 
+def _build_histories(hist_map: dict) -> dict:
+    """把批量取到的历史组装成与 /market/history 逐字一致的响应体。
+
+    只做内存组装，**不新增任何库查询**；前端因此不必再并发 6 个 history 请求。
+    """
+    out = {}
+    for sym, rows in (hist_map or {}).items():
+        points = [{"date": r.date, "value": r.value} for r in (rows or [])]
+        strategy = get_strategy(sym)
+        events = (compute_drawdown_events(points, strategy["red_pct"])
+                  if strategy is not None and strategy.get("red_pct") is not None
+                  else [])
+        first = rows[0] if rows else None
+        out[sym] = {
+            "status": "ok",
+            "symbol": sym,
+            "name": getattr(first, "name", None) or sym,
+            "unit": getattr(first, "unit", None) or "",
+            "points": points,
+            "drawdown_events": events,
+        }
+    return out
+
+
 def _drawdown_from_peak(value: Optional[float], rows) -> dict:
     """当前值相对区间最高点的回撤幅度与峰值信息。
 
@@ -176,9 +200,15 @@ async def get_market_data(db: Session = Depends(get_db), auth: bool = Depends(re
                 else:
                     it["drawdown_level"] = "ok"
 
+        # 曲线历史随主响应一次性返回，前端不再对 6 个 symbol 各发一次
+        # /api/market/history —— 数据本来就在 hist_map 里，过去是重复读同一张表
+        # 6 次（每次 select_all 分页往返）。保留 /market/history 供其它调用方。
+        histories = _build_histories(hist_map)
+
         return {
             "status": "ok",
             "items": items,
+            "histories": histories,
             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "source": "Nasdaq / CBOE / 美国财政部 / COMEX黄金 / 比特币（腾讯·东财·新浪·FRED 兜底）",
         }

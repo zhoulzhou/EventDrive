@@ -268,6 +268,10 @@ def _kick_macro_refresh() -> bool:
                 pass
             _macro_refresh_status["running"] = False
             _macro_refresh_status["finished_at"] = datetime.now().isoformat()
+            try:
+                view_cache.flush()
+            except Exception:  # noqa: BLE001
+                pass
 
     threading.Thread(target=_worker, name="macro-refresh", daemon=True).start()
     return True

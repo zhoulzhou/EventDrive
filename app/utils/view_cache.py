@@ -1,79 +1,58 @@
-"""页面级物化快照：把「算好的整页 JSON」存进云库，跨沙箱回收复用。
+"""页面级产物层（bundle）：整页 JSON 常驻内存，稳态请求零云库往返。
 
-为什么需要
-----------
-cloud_db 的读缓存是进程内字典。crawl_logs 里 instance_boot 近 14 天有 273 个
-间隔，中位数只有 420 秒（7 分钟）——TTL 再长，进程一回收就全清空；写操作
-触发的 clear_cache() 也会整体失效。所以单纯「调 TTL」降不下查询次数。
+2026-11-22 重构前
+------------------
+每个页面请求都要走：算数据指纹（对 ``updated_at`` / ``date`` 等**无索引**列发
+``order by col desc limit 1``，库内是全表扫 + 排序）→ 点查 view_snapshots →
+比对 ``source_stamp`` / ``schema_version`` / ``max_age`` → 命中才返回。为压住
+这些点查又叠了双层 60s TTL 与按表精确失效回调。线上 crawl_logs 显示
+**14 天 246 次 instance_boot（≈17.6 次/天）**，内存缓存刚预热就被回收，
+冷路径反复做指纹点查 —— 降本机制自己变成了成本源。
 
-本模块把日更页面的完整响应写成云库 view_snapshots 的一行，读路径变成：
-  1) 轻量查询取「数据指纹」（每张来源表取最新 1 行，通常 1~3 行）
-  2) 主键点查取快照（1 行）
-  3) 指纹一致、版本一致且未超期 → 直接返回 payload
-  4) 否则调 builder() 现算并回填
+重构后
+------
+把「什么时候算」从「每次请求判断」改成「数据变化时失效一次」：
 
-这些查询本身还会命中 cloud_db 的进程内缓存，所以进程存活期间常常是 0 次
-云库往返；即使刚被回收，也只需几次轻量点查，而不是原来的 5~10 次重查询。
+1. 内存 ``_BUNDLES`` 存整页 payload，命中直接返回，**0 次云库往返**；
+2. 任何业务表写入经 ``cloud_db.clear_cache(table)`` 回调到这里，按依赖表
+   判定是否影响页面数据；影响则清内存 + bump per-key 版本号 + **一次**
+   ``DELETE`` 清空 view_snapshots（同轮 5s 内合并，避免抓取期反复删）；
+   写 ``crawl_logs`` 等无关表完全不触发，零额外开销；
+3. 冷启动内存为空时，**1 次主键点查**读回产物行即可复用，不再算指纹；
+4. ETag 由纯内存版本号生成，**0 次云库往返**。
 
-覆盖面：stock_temp / macro / a_share 三个主页面，以及 stock_temp_series /
-macro_series / hotspot_trend 三个「历史序列页」——后者原本每次开页都要按 key
-批量扫历史表或拉几十天日报 payload，是资源点里扫行/事务的主要来源，而它们
-的数据同样只在定时抓取时变，缓存命中率极高。
-
-ETag 指纹短缓存分两层，都留 STAMP_TTL_SECONDS 秒：
-  - (table, col) -> 最新值：跨 view_key 共享，一次开页连发的主页面 + series
-    请求只回源查一次共享表；
-  - view_key -> 完整指纹：同一页面 60s 内的重复请求连点查都省掉。
-写操作由 cloud_db.clear_cache() 按依赖表精确失效，两层同时清，
-所以「刷新数据」后 ETag 必然变化，不会把旧页面钉死。
+于是指纹、双层 TTL、max_age 兜底、source_stamp 比对整体消失。云库里
+view_snapshots 永远只存「数据未变时」的产物，冷启动读到的必然有效。
 
 一致性
 ------
-- 指纹变了（抓取落库）→ 下次请求必然重建；写操作后的 clear_cache() 会顺带
-  清掉指纹查询的缓存，保证读到新值。
-- schema_version 用于代码口径变更时强制重建（改口径请把版本号 +1）。
-- max_age_hours 是兜底：指纹长期不变也定期重建。
-- 任何异常（表不存在、权限、JSON、网络）都降级回 builder()，页面绝不 500。
-- 本地 SQLite 模式（cloud_db_configured() 为 False）直接走 builder，不依赖新表。
-
-为什么不做「写后删快照」
-------------------------
-cloud_db 的每次写都会调 clear_cache()，若在清缓存时再发 DELETE，会经 _request
-再次触发 clear_cache()，形成递归；抓取期还会产生大量删除。指纹比对是纯读，
-无副作用、不怕后台线程被回收腰斩，也不需要改云函数与 scheduler。
+- 写业务表 → 内存清空 + 云库产物行清空 → 下次请求必然重建，不会读到旧值；
+- 失败响应（status=error）不写产物，避免把错误页钉住；
+- 任何异常降级回 builder()，页面绝不 500；
+- 本地 SQLite 模式不依赖 view_snapshots，直接走 builder；
+- SCHEMA_VERSION 仍作产物格式版本：改口径 +1 即可让旧行自动失效。
 """
 import json
 import logging
 import threading
 import time
-from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, Optional
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, FrozenSet, Optional, Set
 
 from app import cloud_db as _cdb
 
 logger = logging.getLogger(__name__)
 
 T_VIEW = "view_snapshots"
-SCHEMA_VERSION = 2  # 11-22 宏观趋势 series 补入信用/部门 3 项（corp/household/fiscal），旧快照须失效
-MAX_AGE_HOURS = 30
+SCHEMA_VERSION = 3  # 重构为纯内存产物层；旧版 source_stamp 行（v2）一律视为过期
+MAX_AGE_HOURS = 30  # 兼容旧签名保留；新实现靠「写后失效」保证新鲜度，不再用到
 
-# ETag 指纹的进程内短缓存（秒）。一次开页会连发多个接口请求、各算一次 ETag，
-# 60s 内复用同一次点查结果，省掉重复的 Python 层调用与缓存查找。
-# 写操作由 cloud_db.clear_cache() 按依赖表精确失效，不会出现「刷新后 ETag 仍旧」。
-STAMP_TTL_SECONDS = 60
-
-# 每个页面的「数据指纹」来源：一组 (表, 列)，各取最新一行后拼接。
-# 单源时返回值与旧版完全一致（已有快照的 source_stamp 不用重建）。
-#
-# 历史序列页用双源，是为了同时捕获两类写：
-#   - 快照表 updated_at：每次定时抓取都显式重写，能捕获「就地修正历史读数」；
-#   - 历史表 id（自增只增）：能捕获「回填历史」这类只写历史表的操作。
-# 只挂其中任意一个都会漏掉另一类写，导致快照/ETag 钉在旧数据上。
+# 页面 -> 依赖的业务表。只用于判断「这次写要不要让产物失效」，
+# **不再**对它们发任何指纹点查。
 _STAMP_SOURCES: Dict[str, tuple] = {
     "stock_temp": (("stock_temp_indicators", "updated_at"),),
     "macro": (("macro_indicators", "updated_at"),),
     "a_share": (("market_prices", "date"),),
-    # 趋势/历史序列页：数据只在定时抓取时变，一天最多两次，快照命中率极高
     "stock_temp_series": (
         ("stock_temp_indicators", "updated_at"),
         ("stock_temp_history", "id"),
@@ -86,179 +65,191 @@ _STAMP_SOURCES: Dict[str, tuple] = {
         ("daily_hotspots", "updated_at"),
         ("daily_hotspots", "market_date"),
     ),
-    # 主题资金：快照表重写（抓新数据）会改 updated_at，单源足够。
     "theme_capital": (("theme_capital_snapshots", "updated_at"),),
 }
+
+_ALL_DEP_TABLES: FrozenSet[str] = frozenset(
+    t for sources in _STAMP_SOURCES.values() for t, _ in sources
+)
+# 「删全表但带条件」用的哨兵：满足 cloud_db.delete() 必须带过滤条件的安全约束
+_ALL_ROWS_FILTER = {"view_key": "neq.__bundle_never_matches__"}
+# 抓取一轮会连写多张业务表，5 秒内合并成一次 DELETE
+_FLUSH_WINDOW = 5.0
+
+_lock = threading.RLock()
+_BUNDLES: Dict[str, Any] = {}
+_VERSIONS: Dict[str, int] = {}
+_known_keys: Set[str] = set(_STAMP_SOURCES)
+# 已失效但云库行还没被合并 DELETE 的 key。带此标记的 key 一律跳过云库恢复，
+# 直接重算，避免「写后 5s 内首个请求」读到还没删掉的旧产物。
+_invalidated: Set[str] = set()
+_last_cloud_flush = 0.0
+_cloud_dirty = False
 
 
 def _utcnow_naive() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-def _parse_dt(value: Any) -> Optional[datetime]:
-    if isinstance(value, datetime):
-        return value.replace(tzinfo=None)
-    if isinstance(value, str):
-        try:
-            return datetime.fromisoformat(value.strip().replace(" ", "T", 1)).replace(tzinfo=None)
-        except ValueError:
-            return None
-    return None
-
-
-def _stamp_key(view_key: str) -> str:
+def _base(view_key: str) -> str:
     return view_key.split(":", 1)[0]
 
 
-def _stamp_sources(view_key: str) -> tuple:
-    return _STAMP_SOURCES.get(_stamp_key(view_key), ())
+def _deps(view_key: str) -> FrozenSet[str]:
+    return frozenset(t for t, _ in _STAMP_SOURCES.get(_base(view_key), ()))
 
 
-def _stamp_value(table: str, col: str) -> str:
-    """取一张来源表的最新一列；60s 内跨 view_key 共享。
-
-    一次开页会连发主页面与其 series 两个请求，view_key 不同但常常读同一张
-    来源表（stock_temp 与 stock_temp_series 都读 stock_temp_indicators）。
-    按 (表, 列) 缓存才能真正做到「一次开页只回源一次」。
-    """
+def _flush_cloud(force: bool = False) -> None:
+    """清掉云库里的产物行；同轮多次业务写合并成一次 DELETE。"""
+    global _last_cloud_flush, _cloud_dirty
     now = time.time()
-    ck = (table, col)
-    with _stamp_ttl_lock:
-        item = _stamp_value_cache.get(ck)
-        if item and item[0] > now:
-            return item[1]
-    rows = _cdb.select(table, columns=col, order=f"{col}.desc",
-                       limit=1, context="view_cache:stamp")
-    value = str(rows[0].get(col) or "") if rows else ""
-    with _stamp_ttl_lock:
-        _stamp_value_cache[ck] = (now + STAMP_TTL_SECONDS, value)
-    return value
-
-
-def _stamp(view_key: str) -> str:
-    """拼出页面指纹，供 get_or_build 判断要不要重建快照。"""
-    return "|".join(_stamp_value(t, c) for t, c in _stamp_sources(view_key))
-
-
-# ---------------- ETag 指纹短缓存 ----------------
-# view_key -> (expire_at, stamp, 依赖表名 frozenset)
-# (table, col) -> (expire_at, value) —— 表级共享，跨 view_key 复用点查结果
-_stamp_ttl_lock = threading.Lock()
-_stamp_ttl_cache: Dict[str, tuple] = {}
-_stamp_value_cache: Dict[tuple, tuple] = {}
-
-
-def _stamp_tables(view_key: str) -> frozenset:
-    return frozenset(t for t, _ in _stamp_sources(view_key))
-
-
-def _drop_stamp_ttl(view_key: str) -> None:
-    with _stamp_ttl_lock:
-        _stamp_ttl_cache.pop(view_key, None)
+    with _lock:
+        if not _cloud_dirty:
+            return
+        if not force and now - _last_cloud_flush < _FLUSH_WINDOW:
+            return
+        _cloud_dirty = False
+        _last_cloud_flush = now
+    if not _cdb.cloud_db_configured():
+        return
+    try:
+        # representation=False：不回传整批行，省数据库 CPU 与流量
+        _cdb.delete(T_VIEW, filters=dict(_ALL_ROWS_FILTER),
+                    representation=False, context="bundle:flush")
+    except Exception as exc:  # noqa: BLE001 —— 缓存清理失败不能影响写操作
+        logger.debug("[bundle] 清理云库产物失败: %s", exc)
 
 
 def invalidate_stamp_cache(table: Optional[str] = None) -> int:
-    """写操作后失效指纹短缓存；由 cloud_db.clear_cache(table=...) 调用。
+    """写操作后失效产物；由 ``cloud_db.clear_cache(table=...)`` 回调。
 
-    按依赖表精确清：抓 crawl_logs 不会把页面指纹打回源，写 stock_temp_history
-    则只清 stock_temp_series。table 为空表示全清（手动强刷 / 口径变更）。
+    - ``table`` 不在任何页面依赖表里（如 crawl_logs、view_snapshots）→ 直接返回，
+      不产生任何额外请求，也不会递归；
+    - ``table=None``（手动强刷）→ 全失效；
+    - 清内存 + bump ETag 版本 + 标记云库待清（同轮合并成一次 DELETE）。
     """
-    with _stamp_ttl_lock:
-        if not table:
-            n = len(_stamp_ttl_cache)
-            _stamp_ttl_cache.clear()
-            _stamp_value_cache.clear()
-            return n
-        victims = [k for k, item in _stamp_ttl_cache.items()
-                   if table in item[2]]
+    if table == T_VIEW:
+        return 0
+    if table is not None and table not in _ALL_DEP_TABLES:
+        return 0
+    with _lock:
+        # 按依赖表精确清：写 market_prices 只失效 a_share，不会把 macro /
+        # stock_temp 这些没变的页面一起打回源（早间行情轮写这张表很频繁）。
+        victims = (list(_known_keys) if table is None
+                   else [k for k in _known_keys if table in _deps(k)])
         for k in victims:
-            _stamp_ttl_cache.pop(k, None)
-        for ck in [k for k in _stamp_value_cache if k[0] == table]:
-            _stamp_value_cache.pop(ck, None)
-        return len(victims)
+            _BUNDLES.pop(k, None)
+            _VERSIONS[k] = _VERSIONS.get(k, 0) + 1
+            _invalidated.add(k)
+        global _cloud_dirty
+        _cloud_dirty = True
+    _flush_cloud()
+    return len(victims)
 
 
 def _read(view_key: str) -> Optional[Dict[str, Any]]:
     rows = _cdb.select(
-        T_VIEW, columns="payload,source_stamp,built_at,schema_version",
+        T_VIEW, columns="payload,schema_version",
         filters={"view_key": f"eq.{view_key}"}, limit=1,
-        context="view_cache:read",
+        context="bundle:read",
     )
     return rows[0].to_dict() if rows else None
 
 
-def _write(view_key: str, payload: Any, stamp: str) -> None:
+def _write(view_key: str, payload: Any) -> None:
     text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
-    # built_at 要显式写：upsert 的 resolution=merge-duplicates 只更新提供的列，
-    # 依赖数据库 DEFAULT 的话重建后时间戳不会刷新，max_age 兜底会误判。
     _cdb.upsert(T_VIEW, [{
         "view_key": view_key,
         "payload": text,
-        "source_stamp": stamp,
+        "source_stamp": "",
         "built_at": _utcnow_naive().isoformat(sep=" ", timespec="seconds"),
         "schema_version": SCHEMA_VERSION,
-    }], on_conflict="view_key", context="view_cache:write")
+    }], on_conflict="view_key", context="bundle:write")
 
 
 def get_or_build(view_key: str, builder: Callable[[], Any],
                  *, max_age_hours: float = MAX_AGE_HOURS) -> Any:
-    """命中快照则直接返回，否则调 builder() 现算并回填；异常一律降级。"""
+    """命中内存产物则直接返回，否则先点查云库、再降级 builder() 现算。"""
+    with _lock:
+        _known_keys.add(view_key)
+        if view_key in _BUNDLES:
+            return _BUNDLES[view_key]
+        # 数据刚变过：云库里的产物行可能还在等合并删除，绝不能拿它恢复
+        invalidated = view_key in _invalidated
+
     if not _cdb.cloud_db_configured():
         return builder()
-    try:
-        stamp = _stamp(view_key)
-        row = _read(view_key)
-        if row:
-            built = _parse_dt(row.get("built_at"))
-            fresh = (built is None
-                     or built >= _utcnow_naive() - timedelta(hours=max_age_hours))
-            if (fresh and row.get("schema_version") == SCHEMA_VERSION
-                    and row.get("source_stamp") == stamp
-                    and row.get("payload")):
-                return json.loads(row["payload"])
-        payload = builder()
-        # 失败的响应不落快照，免得把错误页缓存 30 小时
-        if isinstance(payload, dict) and payload.get("status") != "error":
-            _write(view_key, payload, stamp)
-            # 刚写入的 built_at 变了，别让 60s 内的 ETag 还停在旧指纹上
-            _drop_stamp_ttl(view_key)
+
+    if not invalidated:
+        try:
+            _flush_cloud()
+            row = _read(view_key)
+            if row and row.get("schema_version") == SCHEMA_VERSION and row.get("payload"):
+                payload = json.loads(row["payload"])
+                with _lock:
+                    _BUNDLES[view_key] = payload
+                return payload
+        except Exception as exc:  # noqa: BLE001 —— 产物层不能让整页 500
+            logger.warning("[bundle] %s 产物不可用，降级实时计算: %s", view_key, exc)
+
+    payload = builder()
+    # 失败响应不落产物，免得把错误页钉在内存/云库里；失效标记保留，下次继续重算
+    if isinstance(payload, dict) and payload.get("status") == "error":
         return payload
-    except Exception as exc:  # noqa: BLE001 —— 缓存层不能让整页 500
-        logger.warning("[view_cache] %s 快照不可用，降级实时计算: %s", view_key, exc)
-        return builder()
+    try:
+        _write(view_key, payload)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[bundle] %s 产物落库失败（内存仍可用）: %s", view_key, exc)
+    with _lock:
+        _BUNDLES[view_key] = payload
+        _invalidated.discard(view_key)
+    return payload
 
 
 def peek_stamp(view_key: str) -> str:
-    """给 ETag 用的轻量指纹：数据指纹 + 快照构建时间。
+    """给 ETag 用的纯内存版本号：0 次云库往返、0 次点查。
 
-    只走 _stamp / _read 两次点查（多数会被 cloud_db 的进程内缓存命中），
-    不跑 builder。结果在进程内留 60s，一次开页的多个接口/多个标签页共用；
-    写操作会由 clear_cache 精确失效。异常返回空串，让 ETag 退化为「每次 200」。
+    写业务表时 ``invalidate_stamp_cache`` 会 bump 版本，抓取后 ETag 必然变化，
+    不会把旧页面钉在 304 里。
     """
-    if not _cdb.cloud_db_configured():
-        return ""
-    now = time.time()
-    with _stamp_ttl_lock:
-        item = _stamp_ttl_cache.get(view_key)
-        if item and item[0] > now:
-            return item[1]
-    try:
-        row = _read(view_key)
-        built = row.get("built_at") if row else None
-        value = "%s|%s" % (_stamp(view_key), _parse_dt(built) or built or "")
-    except Exception:  # noqa: BLE001
-        return ""
-    with _stamp_ttl_lock:
-        _stamp_ttl_cache[view_key] = (
-            now + STAMP_TTL_SECONDS, value, _stamp_tables(view_key))
-    return value
+    with _lock:
+        return "%s.%s" % (SCHEMA_VERSION, _VERSIONS.get(view_key, 0))
 
 
 def invalidate(view_key: Optional[str] = None) -> int:
-    """手动失效（可选）。view_key 为空则清空全部快照，用于口径变更后强制重建。"""
-    if not _cdb.cloud_db_configured():
-        return 0
-    filters = ({"view_key": f"eq.{view_key}"} if view_key
-               else {"built_at": "gte.1970-01-01T00:00:00"})
-    invalidate_stamp_cache()
-    return _cdb.delete(T_VIEW, filters=filters, context="view_cache:invalidate")
+    """手动失效（可选）。view_key 为空则清空全部产物，用于口径变更后强制重建。"""
+    with _lock:
+        victims = ([view_key] if view_key else list(_known_keys))
+        for k in victims:
+            _BUNDLES.pop(k, None)
+            _VERSIONS[k] = _VERSIONS.get(k, 0) + 1
+            _invalidated.add(k)
+        global _cloud_dirty
+        _cloud_dirty = True
+    _flush_cloud(force=True)
+    return len(victims)
+
+
+def flush() -> None:
+    """刷新任务结束时调用：**无条件**清空云库产物行。
+
+    刷新轮的语义就是「本轮所有页面数据都失效」；无条件清能保证下一次冷启动
+    绝不会读到刷新前的旧快照。内存产物在写业务表时已精确失效，页面不受影响。
+    """
+    global _cloud_dirty
+    with _lock:
+        _cloud_dirty = True
+    _flush_cloud(force=True)
+
+
+def stats() -> Dict[str, Any]:
+    """诊断用：内存产物数量与版本。"""
+    with _lock:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "bundles": len(_BUNDLES),
+            "keys": sorted(_BUNDLES),
+            "versions": dict(_VERSIONS),
+            "invalidated": sorted(_invalidated),
+            "cloud_dirty": _cloud_dirty,
+        }

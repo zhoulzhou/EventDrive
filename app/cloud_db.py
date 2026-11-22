@@ -765,18 +765,25 @@ def upsert_history(table: str, records: Sequence[Dict[str, Any]], *,
     - 该 (key, as_of) 不存在 → 新增
     - 已存在且数值相同 → 跳过（不计入 updated）
     - 已存在但数值不同 → 就地修正
+
+    2026-11-22 重构：旧实现为了判重调 ``fetch_history_series(fetch_all=True)``
+    —— ``select_all(max_rows=50000)`` 按 key 把整张历史表分页拉回，只为在
+    Python 里比对几十行；修正再走 ``_update_by_id`` 逐行 PATCH。这是每日
+    刷新最大的一笔扫描开销（macro_indicator_history 已 1064 行、需翻页）。
+    现在改成：
+      1) 一次**精确**查询，只取本次涉及的 (key, as_of)（有 (key,as_of) 索引，
+         通常几十行、1 次往返）；
+      2) 一次批量 ``on_conflict=key,as_of`` upsert（需线上建好唯一约束）；
+      3) 若线上尚未建唯一约束，PostgREST 会拒绝 on_conflict，`upsert()` 返回
+         空列表，自动降级回「insert + 按 id PATCH」，行为与旧版完全一致。
+    因此本改动在 DDL 执行前后都安全，只是执行后少掉逐行 PATCH。
     """
-    added, updated = 0, 0
     records = [r for r in records if r]
     if not records:
         return {"added": 0, "updated": 0}
 
-    # 历史表没有 (key, as_of) 唯一约束，无法用 on_conflict 一次搞定；
-    # 按原实现口径：先查已有 → 分成「新增」与「修正」两批分别写。
-    #
-    # 同批次内可能有重复的 (key, as_of)：**后写的覆盖先写的**（与 SQLite 侧
-    # 逐条遍历、后写入者胜出的行为一致）。注意必须 `dict(rec)` 拷贝后再写回，
-    # 否则 uniq 里存的是 seen 的别名，update 会把已入列的记录一起改掉。
+    # 同批次内重复的 (key, as_of)：后写的覆盖先写的（与 SQLite 侧一致）。
+    # 必须 dict(rec) 拷贝，否则 uniq 里存的是 seen 的别名，update 会连带改动。
     seen: Dict[Tuple[str, Optional[str]], Dict[str, Any]] = {}
     order: List[Tuple[str, Optional[str]]] = []
     for rec in records:
@@ -788,53 +795,69 @@ def upsert_history(table: str, records: Sequence[Dict[str, Any]], *,
             seen[pair].update({k: v for k, v in rec.items() if k != "fetched_at"})
     uniq = [seen[p] for p in order]
 
-    existing_rows = fetch_history_series(table, list(dict.fromkeys(r["key"] for r in uniq)),
-                                         per_key_limit=100000, fetch_all=True)
+    keys = sorted({str(r["key"]) for r in uniq})
+    asofs = sorted({str(r.get("as_of")) for r in uniq if r.get("as_of")})
+    filters: Dict[str, Any] = {"key": "in.(" + ",".join(keys) + ")"}
+    if asofs:
+        filters["as_of"] = "in.(" + ",".join(asofs) + ")"
+    try:
+        existing_rows = select(
+            table, filters=filters, order="key.asc,as_of.desc,id.desc",
+            limit=1000, context="upsert_history:probe",
+        )
+    except Exception as exc:  # noqa: BLE001 —— 探测失败按「无已有行」处理，交给 upsert 兜底
+        logger.warning("[cloud_db] %s 精确判重失败，降级 upsert: %s", table, exc)
+        existing_rows = []
     existing: Dict[Tuple[str, Optional[str]], Row] = {}
-    for key, rows in existing_rows.items():
-        for row in rows:
-            existing[(key, row["as_of"])] = row
+    for row in existing_rows:
+        # 脏数据里可能有重复 pair（实测 macro 表 11 组），保留 id 最大的那条
+        existing.setdefault((row["key"], row["as_of"]), row)
 
-    to_insert: List[Dict[str, Any]] = []
-    to_update: List[Dict[str, Any]] = []
+    payload: List[Dict[str, Any]] = []
+    added = updated = 0
     for rec in uniq:
         row = existing.get((rec["key"], rec.get("as_of")))
-        # fetched_at / created_at / updated_at 若调用方显式给了就原样保留
-        # （存量迁移依赖它们保持真实落库时间；快照刷新不传，走默认值）
+        # fetched_at / created_at / updated_at 显式给了就原样保留（存量迁移依赖）
         extra = {
             k: rec[k] for k in ("fetched_at", "created_at", "updated_at")
             if rec.get(k) is not None
         }
-        if row is None:
-            to_insert.append({
-                "key": rec["key"],
-                "value": rec.get("value"),
-                "as_of": rec.get("as_of"),
-                "source": rec.get("source", "akshare"),
-                "detail": rec.get("detail", "{}"),
-                **extra,
-            })
-            added += 1
+        # 读数等价则跳过，不写、不计数
+        if row is not None and _same_value(row["value"], rec.get("value")):
             continue
-        # 读数等价则跳过
-        if (row["as_of"] or "") == (rec.get("as_of") or "") and _same_value(
-            row["value"], rec.get("value")
-        ):
-            continue
-        to_update.append({
-            "id": row["id"],
+        payload.append({
+            "key": rec["key"],
             "value": rec.get("value"),
-            "source": rec.get("source", row["source"]),
-            "detail": rec.get("detail", row["detail"]),
+            "as_of": rec.get("as_of"),
+            "source": rec.get("source", "akshare"),
+            "detail": rec.get("detail", "{}"),
+            **extra,
         })
-        updated += 1
+        if row is None:
+            added += 1
+        else:
+            updated += 1
+    if not payload:
+        return {"added": 0, "updated": 0}
 
+    ctx = context or f"upsert_history:{table}"
+    # 快路径：唯一约束存在时，一次 POST 完成新增 + 修正
+    if upsert(table, payload, on_conflict="key,as_of", context=ctx):
+        return {"added": added, "updated": updated}
+
+    # 降级：线上还没建 (key,as_of) 唯一约束（PostgREST 拒绝 on_conflict）。
+    # 用探测到的 id 做逐行 PATCH，新增部分一次批量 insert。
+    to_insert = [p for p in payload
+                 if (p["key"], p.get("as_of")) not in existing]
+    to_update = [
+        {"id": existing[(p["key"], p.get("as_of"))]["id"],
+         **{k: v for k, v in p.items() if k not in ("key", "as_of")}}
+        for p in payload if (p["key"], p.get("as_of")) in existing
+    ]
     if to_insert:
-        n = insert(table, to_insert, context=context or f"upsert_history:{table}")
-        added = n  # 写失败时以实际成功数为准
+        added = insert(table, to_insert, context=ctx)
     if to_update:
-        _update_by_id(table, to_update, context=context or f"upsert_history:{table}")
-
+        _update_by_id(table, to_update, context=ctx)
     return {"added": added, "updated": updated}
 
 

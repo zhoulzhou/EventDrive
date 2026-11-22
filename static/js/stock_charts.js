@@ -63,6 +63,10 @@ function mount(id, opt) {
     if (!el) return;
     // 兜底：库没加载出来时不要继续调init（会抛 TypeError），改为显示提示
     if (!echartsReady()) { echartsLoadFailed([id]); return; }
+    // 2026-11-22：重复 loadSeries(true) 会在同一 DOM 上反复 init，旧实例不
+    // dispose 会残留事件监听与 canvas，且 ECharts 对已初始化的节点会告警。
+    const prev = chartReg[id];
+    if (prev && typeof prev.isDisposed === 'function' && !prev.isDisposed()) prev.dispose();
     chartReg[id] = echarts.init(el);
     chartReg[id].setOption(opt);
 }

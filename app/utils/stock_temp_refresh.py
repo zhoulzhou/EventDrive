@@ -241,7 +241,7 @@ def _record_greed(db: Session) -> int:
     }])
 
 
-def _fill_percentiles(db: Session, records: list) -> int:
+def _fill_percentiles(db: Session, records: list, write: bool = True) -> int:
     """给「按分位判定」但本次抓取没算出分位的指标，用历史表补算分位并回写快照。
 
     交易所日频指标（成交额 / 换手率）和产业资本的一次抓取窗口很短，算不出十年分位；
@@ -280,7 +280,11 @@ def _fill_percentiles(db: Session, records: list) -> int:
         fixed.append(rec)
 
     if fixed:
-        crud.upsert_stock_temp_indicators(db, fixed)
+        # 2026-11-22 降本：refresh_snapshot 紧跟着就会对同一批 records 做一次
+        # 完整 upsert，这里再写一遍是纯粹重复的批量写 + 一次全表缓存失效。
+        # 由调用方传 write=False 只改内存；单独调用本函数时仍保持写库行为。
+        if write:
+            crud.upsert_stock_temp_indicators(db, fixed)
         logger.info("股票指标分位补算: %s", [r["key"] for r in fixed])
     return len(fixed)
 
@@ -333,8 +337,9 @@ def refresh_snapshot(db: Optional[Session] = None) -> Tuple[int, Dict[str, str],
             # 两套补算都改写 rec["detail"]，所以 upsert 必须排在补算之后 ——
             # 否则补算结果只留在内存里，快照表拿不到「贪婪分位」，
             # 页面会一直显示「基准分位」而看不到实测分位。
-            #（_fill_percentiles 自身也调 upsert，是它原有的行为，这里不动。）
-            _fill_percentiles(db, records)
+            # 两套补算都只改写 rec["detail"]，不各自写库；统一由下面这一次 upsert
+            # 落快照，避免同批数据被写两次（2026-11-22 降本）。
+            _fill_percentiles(db, records, write=False)
             _fill_greed_percentiles(db, records)
             crud.upsert_stock_temp_indicators(db, records)
             added = crud.add_stock_temp_history(db, records)

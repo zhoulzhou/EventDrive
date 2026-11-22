@@ -195,8 +195,12 @@ def get_news_list(
             filters["source"] = f"eq.{source}"
 
         rows = _cdb.select_all(
-            T_NEWS, filters=filters or None, order="publish_time.desc",
-            max_rows=20000,
+            T_NEWS,
+            # 关键词过滤需要 content，但除此之外只要列表列；不要 select=*
+            # （news 表单行正文几千字，8MB 表全量拉回时放大响应与解析成本）
+            columns=_NEWS_LIST_COLUMNS + ",content",
+            filters=filters or None, order="publish_time.desc",
+            max_rows=10000,
             context="news:all_history" if all_history else "news:recent",
         )
 

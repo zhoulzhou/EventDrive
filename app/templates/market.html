@@ -54,7 +54,7 @@ async function loadMarket() {
         const head = `<div class="market-list-head"><span>指标</span><span>最新值</span>`
             + `<span>较上一记录</span><span>阈值状态</span><span>数据日期</span></div>`;
         grid.innerHTML = head + data.items.map(item => renderRow(item)).join('');
-        renderAllHistory(data.items);
+        renderAllHistory(data.items, data.histories);
     } catch (error) {
         grid.innerHTML = `<div class="error-state"><h2>加载失败</h2><p>${escapeHtml(error.message)}</p></div>`;
     }
@@ -168,7 +168,7 @@ function renderHistoryTip(mx = -1, my = -1) {
     tip.style.top = y + 'px';
 }
 
-async function renderAllHistory(items) {
+async function renderAllHistory(items, bundled) {
     const empty = document.getElementById('historyEmpty');
     // 图表库未就绪时给出明确提示，避免静默空白（用户分不清是数据问题还是脚本问题）
     if (typeof echarts === 'undefined') {
@@ -181,9 +181,16 @@ async function renderAllHistory(items) {
         empty.textContent = '暂无历史数据';
         return;
     }
-    const results = await Promise.all(items.map(item =>
-        fetchWithAuth(`/api/market/history?symbol=${encodeURIComponent(item.symbol)}`).then(r => r.json())
-    ));
+    // 主接口已把全部历史一次性带回（服务端复用同一批查询结果，0 额外读库）。
+    // 只有访问旧版后端、响应里没有 histories 时才回退到逐 symbol 并发请求。
+    let results;
+    if (bundled && Object.keys(bundled).length) {
+        results = items.map(item => bundled[item.symbol]).filter(Boolean);
+    } else {
+        results = await Promise.all(items.map(item =>
+            fetchWithAuth(`/api/market/history?symbol=${encodeURIComponent(item.symbol)}`).then(r => r.json())
+        ));
+    }
     const series = results.filter(d => d.status === 'ok' && d.points && d.points.length);
     // 各 symbol 的 10% 回撤事件（峰值日期/值 + 低点日期/值），供图表标记
     const eventsMap = {};
