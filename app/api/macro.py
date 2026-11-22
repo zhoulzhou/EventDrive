@@ -3,7 +3,6 @@
 - GET  /api/macro           读取当前指标与组合解读（**只读库，不再自行抓取**）
 - POST /api/macro/refresh   强制重新抓取全部指标（页面「刷新数据」按钮走这里）
 - GET  /api/macro/history   查询各指标的历史读数（只增不改的历史表）
-- GET  /api/macro/series    读取各指标的历史序列（热度趋势页用）
 - POST /api/macro/backfill  回溯补齐历史（**页面已无入口**，仅备必要时手动调用）
 
 三个维度（3 / 4 / 3 项），全部自动获取、无手工录入：
@@ -24,9 +23,9 @@ POST /refresh 共用同一份）。其中**日频资金面每轮都抓，月频�
 GET 接口只读库、不触发任何外部请求，所以打开页面是瞬时的；要立刻更新就点页面的
 「刷新数据」按钮（POST /refresh，它走全量抓取，不受发布日历限制）。
 
-**「宏观趋势」页的长历史序列不由定时任务生成**：定时任务只抓当前读数（顺带把读数
-发生变化的行追加进历史表），历史回溯完全靠页面「补齐历史数据」按钮按需触发
-（POST /api/macro/backfill）。
+**「宏观趋势」页已于 2026-11-22 下线**：长历史序列不再有页面消费者，批量读历史表
+的 /api/macro/series 接口随之删除。定时任务仍逐日把读数变化追加进历史表（分位窗口
+与口径回归要用），历史回溯保留 POST /api/macro/backfill 作为必要时的手动修复入口。
 
 抓取失败的指标保留上一次成功读数并在响应 errors 中提示，不会清空已有数据，
 也不影响其他指标。
@@ -44,7 +43,6 @@ from app.database import get_db
 from app import crud
 from app.api.login import require_auth
 from app.utils import http_cache
-from app.utils import macro_backfill as mbf
 from app.utils import macro_indicators as mi
 from app.utils import macro_refresh as mrf
 from app.utils import view_cache
@@ -326,88 +324,6 @@ def get_macro_history(
     except Exception as e:
         logger.error("查询市场指标历史失败: %s", e, exc_info=True)
         return {"status": "error", "message": str(e)}
-
-
-@router.get("/macro/series")
-def get_macro_series(
-    request: Request,
-    response: Response,
-    per_key: int = 3000,
-    db: Session = Depends(get_db),
-    auth: bool = Depends(require_auth),
-):
-    """返回「三组一定位」图表面板所需的全部历史序列。
-
-    - daily  ：日频序列（DR001 偏离、R001 − DR001、1Y AAA 同业存单收益率）
-    - monthly：月度序列（PMI、PPI、社融存量同比、M1/M2 同比、M1−M2 剪刀差），
-               用于阈值带图、双线剪刀差图、归一化叠加与四象限轨迹
-    - thermometer：宏观温度计序列（总分 + 三个子温度计 + 价差）。温度计是**合成值**，
-               不在指标表里，由历史表 key="macro_thermometer" 的打卡记录还原
-    - anchor_steps / overnight_steps：政策利率档位。2026-11-02 换锚前用 7 天期档位
-               减去 overnight_offset_bp 折算成隔夜等价，之后直接用隔夜期档位
-
-    序列一律按时间正序返回，元素为 {as_of, value, source}。
-
-    与 /stock-temp/series 同理：按 key 批量读历史表是云库扫行大户，但数据只在
-    定时抓取时变，故整份响应走 view_cache 物化快照 + ETag，命中即一次点查返回。
-    """
-    per_key = max(10, min(int(per_key or 3000), 5000))
-    key = f"macro_series:{per_key}"
-    tag = http_cache.etag(key)
-    early = http_cache.not_modified(request, tag)
-    if early is not None:
-        return early
-
-    def build():
-        try:
-            chart_keys = list(mi.CHART_KEYS) + [mi.THERMOMETER_KEY]
-            grouped = crud.get_macro_history_series(db, chart_keys, per_key_limit=per_key)
-
-            def _pack(k: str):
-                return [
-                    {"as_of": r.as_of, "value": r.value, "source": r.source}
-                    for r in grouped.get(k) or []
-                    if r.value is not None
-                ]
-
-            daily = {k: _pack(k) for k in mi.CHART_DAILY_KEYS}
-            monthly = {k: _pack(k) for k in mi.CHART_MONTHLY_KEYS}
-
-            # 温度计：value = 总分，detail 里存三个子温度计的分数与价差
-            thermometer = []
-            for r in grouped.get(mi.THERMOMETER_KEY) or []:
-                if r.value is None:
-                    continue
-                detail = mi.load_detail(r.detail) or {}
-                row = {"as_of": r.as_of, "total": r.value}
-                for sub in ("liquidity", "heat", "structure"):
-                    v = detail.get(sub)
-                    row[sub] = v if isinstance(v, (int, float)) else None
-                spread = detail.get("spread")
-                row["spread"] = spread if isinstance(spread, (int, float)) else None
-                row["reading"] = detail.get("reading")
-                thermometer.append(row)
-
-            counts = {k: len(v) for k, v in list(daily.items()) + list(monthly.items())}
-            counts[mi.THERMOMETER_KEY] = len(thermometer)
-            return {
-                "status": "ok",
-                "daily": daily,
-                "monthly": monthly,
-                "thermometer": thermometer,
-                "anchor_steps": [{"from": d, "rate": r} for d, r in mbf.POLICY_RATE_STEPS],
-                "overnight_steps": [{"from": d, "rate": r} for d, r in mbf.OVERNIGHT_POLICY_STEPS],
-                "overnight_offset_bp": mbf.OVERNIGHT_EQUIV_OFFSET_BP,
-                "counts": counts,
-                "total": sum(counts.values()),
-            }
-        except Exception as e:  # noqa: BLE001
-            logger.error("获取市场指标序列失败: %s", e, exc_info=True)
-            return {"status": "error", "message": str(e)}
-
-    result = view_cache.get_or_build(key, build)
-    http_cache.apply_for(response, tag, result)
-    return result
 
 
 @router.post("/macro/backfill")

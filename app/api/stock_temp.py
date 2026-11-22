@@ -2,7 +2,6 @@
 
 - GET  /api/stock-temp          读取当前指标、分层判读与综合温度计（**只读库，不再自行抓取**）
 - POST /api/stock-temp/refresh  强制重新抓取全部指标（页面「刷新数据」按钮走这里）
-- GET  /api/stock-temp/series   读取趋势图所需的历史序列 + 每日综合温度打卡
 - GET  /api/stock-temp/history  查询任一指标的历史读数（只增不改的历史表）
 - POST /api/stock-temp/backfill 回溯补齐历史（**页面已无入口**，仅备必要时手动调用）
 
@@ -21,10 +20,9 @@ StockTempHistory）。抓取失败的指标保留上一次成功读数并在响�
 GET 接口只读库、不触发任何外部请求，所以打开页面是瞬时的（交易所日频数据逐日抓取一次
 要5 分钟以上，绝不能挂在页面请求上）。
 
-**「热度趋势」页的数据从现在开始逐日积累，不做历史回溯**：定时任务每次抓取都会把各
-指标读数与当日综合温度打卡（key="temperature"，detail 含三层温度与分离度）写进历史表，
-/series 只读库返回并按日画曲线。页面已删除「补齐历史数据」按钮，也没有实时重建逻辑 ——
-曲线长短取决于启用天数，这是预期行为。
+**「热度趋势」页已于 2026-11-22 下线**：批量扫历史表的 /series 接口随之删除。
+定时任务每次抓取仍把各指标读数与当日综合温度打卡（key="temperature"）写进历史表，
+因为这些历史是分位窗口、贪婪指数与今日热点情绪温度的口径依赖，不是只给曲线用的。
 """
 import logging
 import threading
@@ -312,88 +310,6 @@ def probe_sources(auth: bool = Depends(require_auth)):
             item["error"] = f"{type(e).__name__}: {str(e)[:160]}"
         out.append(item)
     return {"status": "ok", "results": out}
-
-
-@router.get("/stock-temp/series")
-def get_stock_temp_series(
-    request: Request,
-    response: Response,
-    per_key: int = 6000,
-    db: Session = Depends(get_db),
-    auth: bool = Depends(require_auth),
-):
-    """返回趋势面板所需的历史序列，以及**从历史表读取的每日综合温度**。
-
-    - series      ：{指标键: [{as_of, value, source}, ...]}，时间正序
-    - temperature ：{daily: [{as_of, total, valuation, sentiment, capital, spread}]}
-    - counts      ：各指标可用点数，前端据此决定画什么
-
-    「热度趋势」页只展示各指标曲线，数据**全部来自历史表**、从现在开始逐日积累
-    （定时任务每天收盘抓一次写入），不再做历史回溯、不再实时重建。
-    综合温度取每次刷新写入的打卡记录（key="temperature"），三层温度从其 detail 解析。
-
-    这段序列每次开页都要按 key 批量扫历史表，是云库扫行大户；数据只在收盘抓取
-    时变，所以整份响应走 view_cache 物化快照 + ETag 协商缓存，命中即一次点查返回。
-    per_key 纳入 view_key，避免不同窗口的快照串味。
-    """
-    per_key = max(10, min(int(per_key or 6000), 20000))
-    key = f"stock_temp_series:{per_key}"
-    tag = http_cache.etag(key)
-    early = http_cache.not_modified(request, tag)
-    if early is not None:
-        return early
-
-    def build():
-        try:
-            chart_keys = list(st.CHART_KEYS) + ["temperature"]
-            grouped = crud.get_stock_temp_history_series(db, chart_keys, per_key_limit=per_key)
-
-            series = {}
-            counts = {}
-            for k in st.CHART_KEYS:
-                rows = grouped.get(k) or []
-                pts = [
-                    {"as_of": r.as_of, "value": r.value, "source": r.source}
-                    for r in rows if r.value is not None and r.as_of
-                ]
-                series[k] = pts
-                counts[k] = len(pts)
-
-            daily = []
-            for r in grouped.get("temperature") or []:
-                if r.value is None or not r.as_of:
-                    continue
-                d = st.load_detail(r.detail) or {}
-                row = {"as_of": r.as_of, "total": r.value}
-                for field in st.TEMP_TRACK_KEYS:
-                    if field == "total":
-                        continue
-                    v = d.get(st.TEMP_LAYER_NAMES.get(field, ""))
-                    row[field] = v if isinstance(v, (int, float)) else None
-                spread = d.get("三层分离度(pp)")
-                row["spread"] = spread if isinstance(spread, (int, float)) else None
-                daily.append(row)
-
-            return {
-                "status": "ok",
-                "series": series,
-                "temperature": {
-                    "daily": daily,
-                    "note": (
-                        "综合温度为每次收盘刷新时写入的打卡记录，三层温度取自同一记录的明细。"
-                        "自启用起逐日积累，样本少时仅供参考。"
-                    ),
-                },
-                "counts": counts,
-                "total": sum(counts.values()),
-            }
-        except Exception as e:  # noqa: BLE001
-            logger.error("获取股票指标序列失败: %s", e, exc_info=True)
-            return {"status": "error", "message": str(e)}
-
-    result = view_cache.get_or_build(key, build)
-    http_cache.apply_for(response, tag, result)
-    return result
 
 
 @router.get("/stock-temp/history")

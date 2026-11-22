@@ -16,7 +16,7 @@ from starlette.requests import Request
 
 from app.config import settings
 from app.database import engine, Base, ensure_schema_compatibility
-from app.api import (news, crawl, login, market, index_alarm, finance, valuation,
+from app.api import (news, crawl, login, market, finance, valuation,
                      macro, stock_temp, lhb, a_share, hotspot, theme_capital)
 from app.api.login import is_logged_in
 
@@ -53,15 +53,8 @@ else:
         print(f"⚠ 本地 SQLite 初始化失败（不阻断服务启动）: {exc}")
         logger.warning("本地 SQLite 初始化失败: %s", exc)
 
-# 指数预警：index/ 下 4 个 CSV 是**唯一数据源**（按 mtime 缓存，随发布进 git）。
-# 2026-11-22 降本：删掉「CSV 缺失就查 index_history 表」的降级分支。
-# pg_stat_user_tables 显示这张 2967 行的表被全表扫 525 次 / 累计 101 万行，
-# 而页面本来就不读它；保留降级只会在 CSV 偶尔缺失时制造一笔无谓的大扫描。
-if index_alarm.load_index_points_from_csv() is not None:
-    print("✅ 指数预警数据源:index/ CSV(直接读取,按 mtime 缓存)")
-else:
-    print("⚠ 未读到 index/ CSV，指数预警页将为空；请检查 4 个 CSV 是否随发布上传")
-    logger.warning("index/ CSV 缺失：不再降级查 index_history 表（2026-11-22 降本）")
+# 2026-11-22 二次重构：「指数预警」页已下线，index/ CSV 与 index_history 表
+# 不再参与启动；冷启动少一次目录扫描、4 个 CSV 解析与 mtime 缓存初始化。
 
 # ---- 实例生命周期 ----
 # 云沙箱会被回收，进程随时可能被换成一个新实例。这里记下本进程的启动时刻：
@@ -137,6 +130,8 @@ static_dir.mkdir(exist_ok=True)
 # 本地开发时文件本来就不存在，unlink 抛 FileNotFoundError 被忽略，无副作用。
 _OBSOLETE_STATIC = (
     "js/chart.umd.min.js",  # Chart.js：2026-10-21 全站改用 ECharts 后废弃
+    "js/macro_charts.js",   # 宏观趋势页：2026-11-22 下线
+    "js/stock_charts.js",   # 热度趋势页：2026-11-22 下线
 )
 
 # static 根目录下以 _ 开头的 html 一律是本地截图/调试用的临时页（内置演示账号密码），
@@ -256,7 +251,6 @@ app.include_router(news.router, prefix="/api", tags=["news"])
 app.include_router(crawl.router, prefix="/api", tags=["crawl"])
 app.include_router(login.router, prefix="/api", tags=["login"])
 app.include_router(market.router, prefix="/api", tags=["market"])
-app.include_router(index_alarm.router, prefix="/api", tags=["index-alarm"])
 app.include_router(finance.router, prefix="/api", tags=["finance"])
 app.include_router(valuation.router, prefix="/api", tags=["valuation"])
 app.include_router(macro.router, prefix="/api", tags=["macro"])
@@ -395,13 +389,6 @@ async def a_share_page(request: Request):
     return render_template("a_share.html", {"request": request})
 
 
-@app.get("/index-alarm")
-async def index_alarm_page(request: Request):
-    if not is_logged_in(request):
-        return RedirectResponse(url="/login")
-    return render_template("index_alarm.html", {"request": request})
-
-
 @app.get("/finance")
 async def finance_page(request: Request):
     if not is_logged_in(request):
@@ -423,28 +410,12 @@ async def macro_page(request: Request):
     return render_template("macro.html", {"request": request})
 
 
-@app.get("/macro-trend")
-async def macro_trend_page(request: Request):
-    """宏观趋势：只看历史曲线与走势（图表实现见 static/js/macro_charts.js）。"""
-    if not is_logged_in(request):
-        return RedirectResponse(url="/login")
-    return render_template("macro_trend.html", {"request": request})
-
-
 @app.get("/stock-temp")
 async def stock_temp_page(request: Request):
-    """股票指标：只看当前读数与阈值分档（历史曲线见 /stock-trend）。"""
+    """股市热度：当前读数、分位分档与综合温度计（只读库）。"""
     if not is_logged_in(request):
         return RedirectResponse(url="/login")
     return render_template("stock_temp.html", {"request": request})
-
-
-@app.get("/stock-trend")
-async def stock_trend_page(request: Request):
-    """股票趋势：只看历史曲线与走势（图表实现见 static/js/stock_charts.js）。"""
-    if not is_logged_in(request):
-        return RedirectResponse(url="/login")
-    return render_template("stock_trend.html", {"request": request})
 
 
 @app.get("/lhb")
@@ -467,13 +438,10 @@ _PAGE_LINKS = [
     ("/crawl", "抓取"),
     ("/market", "全球行情"),
     ("/a-share", "股市行情"),
-    ("/index-alarm", "指数预警"),
     ("/finance", "财务"),
     ("/valuation", "估值"),
     ("/macro", "宏观指标"),
-    ("/macro-trend", "宏观趋势"),
     ("/stock-temp", "股市热度"),
-    ("/stock-trend", "热度趋势"),
 ]
 
 

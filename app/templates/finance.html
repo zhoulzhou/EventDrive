@@ -149,7 +149,7 @@ function chartLoadFailed(elId) {
 }
 
 function renderIndicatorChart(elId, ind, periods, sharedRange) {
-    // 兜底：图表库未加载时显示提示，避免整页空白（详见 macro_charts.js 同名注释）
+    // 兜底：图表库未加载时显示提示，避免整页空白
     if (typeof echarts === 'undefined' || typeof echarts.init !== 'function') {
         chartLoadFailed(elId);
         return;

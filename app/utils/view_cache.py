@@ -24,6 +24,13 @@
 于是指纹、双层 TTL、max_age 兜底、source_stamp 比对整体消失。云库里
 view_snapshots 永远只存「数据未变时」的产物，冷启动读到的必然有效。
 
+2026-11-22 二次重构（删页后收敛）
+--------------------------------
+下线「热度趋势 / 宏观趋势 / 指数预警」三页，view_key 7 -> 5：两个 series
+批量扫历史表的接口整体删除（它们曾是云库扫行大户），剩余 5 页都只读各自
+最新快照表。SCHEMA_VERSION 3 -> 4 让线上旧产物行一次性失效；历史表仍由
+刷新 Worker 逐日写入供分位窗口使用，但不再进入任何页面读路径。
+
 一致性
 ------
 - 写业务表 → 内存清空 + 云库产物行清空 → 下次请求必然重建，不会读到旧值；
@@ -44,27 +51,19 @@ from app import cloud_db as _cdb
 logger = logging.getLogger(__name__)
 
 T_VIEW = "view_snapshots"
-SCHEMA_VERSION = 3  # 重构为纯内存产物层；旧版 source_stamp 行（v2）一律视为过期
+SCHEMA_VERSION = 4  # 2026-11-22 二次重构：删掉两个趋势页产物，线上 v3 行一律失效
 MAX_AGE_HOURS = 30  # 兼容旧签名保留；新实现靠「写后失效」保证新鲜度，不再用到
 
 # 页面 -> 依赖的业务表。只用于判断「这次写要不要让产物失效」，
 # **不再**对它们发任何指纹点查。
+# 2026-11-22 二次重构：下线「热度趋势 / 宏观趋势 / 指数预警」三页后，
+# 产物从 7 个 view_key 收敛到 5 个；两个 series 的批量历史表读取路径整体消失，
+# 剩余页面都只读各自的最新快照表，依赖表也随之精简。
 _STAMP_SOURCES: Dict[str, tuple] = {
     "stock_temp": (("stock_temp_indicators", "updated_at"),),
     "macro": (("macro_indicators", "updated_at"),),
     "a_share": (("market_prices", "date"),),
-    "stock_temp_series": (
-        ("stock_temp_indicators", "updated_at"),
-        ("stock_temp_history", "id"),
-    ),
-    "macro_series": (
-        ("macro_indicators", "updated_at"),
-        ("macro_indicator_history", "id"),
-    ),
-    "hotspot_trend": (
-        ("daily_hotspots", "updated_at"),
-        ("daily_hotspots", "market_date"),
-    ),
+    "hotspot_trend": (("daily_hotspots", "updated_at"),),
     "theme_capital": (("theme_capital_snapshots", "updated_at"),),
 }
 

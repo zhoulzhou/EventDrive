@@ -2613,14 +2613,10 @@ def reconstruct_temperature(series_map: Dict[str, List[Dict[str, Any]]]) -> Dict
     }
 
 
-# ------------------------------------------------- 每日综合温度打卡（读库口径）
+# ------------------------------------------------- 每日综合温度打卡（落库口径）
 #
-# 「热度趋势」页已改为「只展示各指标曲线、数据从现在开始逐日积累」，不再做历史回溯、
-# 不再实时重建月度轨迹。每次刷新抓取成功后会由 stock_temp_refresh._record_temperature()
-# 写入一条 key="temperature" 的打卡（value=综合温度，detail 里带三层温度与分离度），
-# /api/stock-temp/series 直接读这些打卡，前端按日画曲线。
+# 每次刷新抓取成功后由 stock_temp_refresh._record_temperature() 写入一条
+# key="temperature" 的打卡（value=综合温度，detail 带三层温度与分离度）。
+# 2026-11-22「热度趋势」页下线后，这些打卡仍被今日热点的「情绪温度」与
+# 分位窗口消费，必须继续逐日写入，不能随页面一起删。
 
-TEMP_TRACK_KEYS = ("valuation", "sentiment", "capital", "total")
-
-# 打卡 detail 里三层温度用的键名（与 TEMP_LAYERS 的 name 对应）
-TEMP_LAYER_NAMES = {layer["key"]: layer["name"] for layer in TEMP_LAYERS}

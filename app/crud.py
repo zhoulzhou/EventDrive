@@ -35,7 +35,6 @@ T_THEME_CAPITAL = "theme_capital_snapshots"
 
 # ---- 大表（第二步迁移）----
 T_NEWS = "news"
-T_INDEX_HIST = "index_history"
 T_FINANCIAL = "financial_reports"
 T_MARKET_PRICE = "market_prices"
 T_STRATEGY = "market_strategy_state"
@@ -709,76 +708,6 @@ def save_market_strategy_state(
     return state
 
 
-# index/ 下的 CSV 文件名 -> IndexHistory 表列名（列名取 CSV 文件名，与市场行情字段分离）
-INDEX_CSV_COLUMNS = {
-    "NASDAQCOM_2015.csv": "NASDAQCOM_2015",
-    "VIXCLS_2015.csv": "VIXCLS_2015",
-    "DGS2_2015.csv": "DGS2_2015",
-    "DGS10_2015.csv": "DGS10_2015",
-}
-INDEX_COLUMN_NAMES = [
-    "NASDAQCOM_2015",
-    "VIXCLS_2015",
-    "DGS2_2015",
-    "DGS10_2015",
-]
-
-
-def get_index_history_all(db: Session) -> List[models.IndexHistory]:
-    """返回指数预警全部历史记录（按日期升序）。"""
-    if _USE_CLOUD:
-        return _cdb.select_all(T_INDEX_HIST, order="date.asc", max_rows=20000,
-                               context="get_index_history_all")
-    return (
-        db.query(models.IndexHistory)
-        .order_by(models.IndexHistory.date.asc())
-        .all()
-    )
-
-
-def get_index_history_count(db: Session) -> int:
-    if _USE_CLOUD:
-        return _cdb.count(T_INDEX_HIST, context="get_index_history_count")
-    return db.query(models.IndexHistory).count()
-
-
-def delete_all_index_history(db: Session) -> int:
-    """清空指数预警历史表（CSV 更新后强制重导时使用）。"""
-    if _USE_CLOUD:
-        n = _cdb.count(T_INDEX_HIST, context="delete_all_index_history:count")
-        # 该表没有「全表删」的安全兜底（delete 拒绝无条件调用），用兜底键显式表达意图
-        _cdb.delete(T_INDEX_HIST, filters={"date": "not.is.null"}, context="delete_all_index_history")
-        return n
-    deleted = db.query(models.IndexHistory).delete()
-    db.commit()
-    return deleted
-
-
-def upsert_index_history_rows(db: Session, rows: List[dict]) -> int:
-    """按 date 更新或插入多条指数预警历史记录。rows 形如 [{date, column, value}]。"""
-    if _USE_CLOUD:
-        # 先按 date 聚合（同一天可能多次赋不同列），再 upsert
-        merged: Dict[str, Dict[str, Any]] = {}
-        for row in rows:
-            merged.setdefault(row["date"], {"date": row["date"]})[row["column"]] = row["value"]
-        payload = list(merged.values())
-        _cdb.upsert(T_INDEX_HIST, payload, on_conflict="date", context="upsert_index_history")
-        return len(merged)
-
-    seen: Dict[str, models.IndexHistory] = {}
-    for row in rows:
-        rec = seen.get(row["date"])
-        if rec is None:
-            rec = db.query(models.IndexHistory).filter(models.IndexHistory.date == row["date"]).first()
-            if rec is None:
-                rec = models.IndexHistory(date=row["date"])
-                db.add(rec)
-            seen[row["date"]] = rec
-        setattr(rec, row["column"], row["value"])
-    db.commit()
-    return len(seen)
-
-
 # 财务指标 显示名 -> FinancialReport 表列名（顺序即展示顺序）
 FINANCIAL_FIELD_COLUMNS = {
     "营业收入": "revenue",
@@ -1292,40 +1221,6 @@ def bulk_upsert_macro_history(db: Session, records: List[dict]) -> Dict[str, int
     if added or updated:
         db.commit()
     return {"added": added, "updated": updated}
-
-
-def get_macro_history_series(
-    db: Session,
-    keys: List[str],
-    per_key_limit: int = 3000,
-) -> Dict[str, List[models.MacroIndicatorHistory]]:
-    """按指标取历史序列（时间正序），供图表使用。
-
-    按 as_of（数据日期）排序而非自增 id：回溯补齐前已存在的「最新一期」记录
-    id 很小，若按 id 排会插到序列开头，导致折线图乱序。
-    每个指标最多取 per_key_limit 条最新记录，再按时间正序返回。
-    """
-    if _USE_CLOUD:
-        return _cdb.fetch_history_series(T_MACRO_HIST, keys,
-                                          per_key_limit=per_key_limit)
-    result: Dict[str, List[models.MacroIndicatorHistory]] = {k: [] for k in keys}
-    if not keys:
-        return result
-
-    for key in keys:
-        rows = (
-            db.query(models.MacroIndicatorHistory)
-            .filter(models.MacroIndicatorHistory.key == key)
-            .order_by(
-                models.MacroIndicatorHistory.as_of.desc(),
-                models.MacroIndicatorHistory.id.desc(),
-            )
-            .limit(per_key_limit)
-            .all()
-        )
-        rows.reverse()  # 转成时间正序
-        result[key] = rows
-    return result
 
 
 # ================================================================ 股票指标

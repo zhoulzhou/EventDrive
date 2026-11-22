@@ -38,7 +38,6 @@
 | 域 | 数据源 |
 |----|--------|
 | 市场行情 | Nasdaq API / CBOE / 美国财政部 CSV（FRED 兜底） |
-| 指数预警 | `index/*.csv` 离线导入 |
 | 宏观指标 | akshare + 央行官网 |
 | 股票温度计 | akshare + 交易所官网 |
 | A 股指数行情 | 腾讯日线（新浪指数日线 / 东财日线兜底） |
@@ -102,13 +101,12 @@ EventDrive/
 │   ├── crud.py                 # 数据访问层
 │   ├── scheduler.py            # APScheduler 编排
 │   ├── market_strategy.py      # 峰值回撤策略引擎
-│   ├── api/                    # 11 个 router
+│   ├── api/                    # API router
 │   │   ├── news.py             # 新闻列表 / 详情
 │   │   ├── crawl.py            # 手动触发抓取 + 抓取状态
 │   │   ├── login.py            # 登录鉴权
 │   │   ├── market.py           # 全球行情（美股）
 │   │   ├── a_share.py          # 股市行情（A 股指数：上证指数 / 科创50）
-│   │   ├── index_alarm.py      # 指数预警
 │   │   ├── finance.py          # 财务指标
 │   │   ├── valuation.py        # 公司估值（DCF）
 │   │   ├── macro.py            # 宏观指标
@@ -118,13 +116,12 @@ EventDrive/
 │   │   ├── base.py             # BaseCrawler / NewsItem
 │   │   ├── eastmoney_depth.py  # 东方财富（接口方式，唯一新闻源）
 │   │   └── market_data.py      # 市场行情
-│   ├── utils/                  # 16 个工具模块
+│   ├── utils/                  # 工具模块
 │   │   ├── index_daily.py      # A 股指数日线（上证 / 科创50，多源降级 + 今年以来回填）
 │   │   └── etf_flow.py         # 宽基 ETF 净流入（交易所份额差分 × 收盘价）
-│   └── templates/              # 15 个页面模板
+│   └── templates/              # 页面模板
 ├── static/                     # CSS / JS / 第三方 echarts
 ├── data/db.sqlite3             # SQLite 数据库
-├── index/*.csv                 # 指数历史数据（FRED 导出）
 ├── docs/                       # 调度器执行逻辑说明
 ├── requirements.txt
 ├── .env.example
@@ -176,7 +173,6 @@ cp .env.example .env
 | `RATE_LIMIT_MAX_REQS_PER_RUN` | `12` | 单次任务单 host 请求上限 |
 | `RATE_LIMIT_DAILY_QUOTA` | `200` | 单 host 每日请求上限（0=不限） |
 | `TASK_DAILY_QUOTA` | `8` | akshare 类任务每日执行上限 |
-| `RELOAD_INDEX_DATA` | `false` | 置 1 强制重导 `index/*.csv` |
 | `MACRO_CACHE_TTL_HOURS` | `12` | 页面惰性抓取的缓存有效期 |
 | `CLOUD_DB_CACHE_TTL` | `3600` | 云库读缓存有效期（秒），0 关闭。数据日更、写操作后自动整体失效，长 TTL 不影响一致性但能减少重复回源消耗资源点 |
 
@@ -447,8 +443,6 @@ TASK_DAILY_QUOTA=8
 
 运行期状态可通过 `get_limiter().snapshot()` 与 `task_quota_snapshot()` 查看（各 host 今日请求数、剩余令牌、连续失败次数、退避剩余秒数）。
 
-> 指数预警页读的是本地 `index/*.csv`，不发外部请求，因此不经过限流。
-
 ## 页面一览
 
 | 路径 | 页面 |
@@ -458,9 +452,8 @@ TASK_DAILY_QUOTA=8
 | `/crawl` | 抓取控制台（手动触发 + 实时日志） |
 | `/market` | 市场行情（美股：纳斯达克100 / VIX / 美债） |
 | `/a-share` | 股市行情（上证指数 / 科创50 今年以来曲线） |
-| `/index-alarm` | 指数预警 |
-| `/macro` `/macro-trend` | 宏观指标 |
-| `/stock-temp` `/stock-trend` | 股票温度计 |
+| `/macro` | 宏观指标 |
+| `/stock-temp` | 股市热度 |
 | `/lhb` | 龙虎榜（榜单打分 + 买卖前五席位 + 席位字典） |
 | `/finance` | 财务指标 |
 | `/valuation` | 公司估值 |
@@ -549,16 +542,9 @@ TASK_DAILY_QUOTA=8
 
 历史打卡 key = `greed_index`（含 5 日移动平均、情绪/估值层分项、两个确认层分位），曲线从零积累，与其他指标一致。
 
-### 趋势页数据从零积累
+### 历史表仍逐日写入（趋势页已下线）
 
-`/stock-trend` 与 `/macro-trend` **不做历史回溯**，数据由定时任务每天收盘逐日写入历史表，曲线越用越长。两页已删除「补齐历史数据」按钮，`POST /api/*/backfill` 仅保留为手动补数的备用接口（页面无入口）。
-
-因此：
-
-- 刚启用时每条曲线只有 1 个点（前端按 1 点画圆点、≥2 点画线），属预期行为。
-- **月频指标攒得慢**：宏观的 PMI / PPI / 社融 / M1-M2 / 中长贷 / 财政存款都是月度。
-- **融资余额曲线画的是「占流通市值%」**（与指标卡判档同口径，阈值 2.0 / 2.5 / 3.0 / 3.5%），不是余额。逐日流通市值没有批量数据源，所以该序列同样是每天一个点。
-- 宏观趋势页只保留各指标曲线，跨指标合成图（四象限、36 月 z-score）已移除 —— 它们依赖长期月度历史，从零积累会长期空白。
+2026-11-22 下线 `/stock-trend`、`/macro-trend`、`/index-alarm` 三页，批量读历史表的两个 `/series` 接口一并删除。`macro_indicator_history` / `stock_temp_history` **继续由收盘任务逐日写入**：它们是分位窗口、贪婪指数、今日热点「情绪温度」的口径依赖，不是只给曲线用的。`POST /api/*/backfill` 仍保留为手动补数入口（页面无入口；同步接口会撞 60s 网关超时，缺历史优先用 `?domains=macro|stock_temp` 按域刷新）。
 
 ### 宏观温度计
 
@@ -665,7 +651,7 @@ TASK_DAILY_QUOTA=8
 
 ## 前端资源与缓存
 
-- **所有曲线一律用 ECharts**（硬约定）：`static/js/echarts.min.js` 本地库，6 个图表页共用（市场行情 / 股市行情 / 指数预警 / 财务指标 / 热度趋势 / 宏观趋势）。不使用外部 CDN，也不引入 Chart.js 或其他图表库；新增图表沿用「独立 `*_charts.js` + `echarts.init` + `chart-load-failed` 兜底」的现有模式。
+- **所有曲线一律用 ECharts**（硬约定）：`static/js/echarts.min.js` 本地库，6 个图表页共用（市场行情 / 股市行情 / 热点趋势 / 主题资金 / 龙虎榜单 / 财务指标）。不使用外部 CDN，也不引入 Chart.js 或其他图表库；新增图表沿用「独立 `*_charts.js` + `echarts.init` + `chart-load-failed` 兜底」的现有模式。
 - 原 `static/js/chart.umd.min.js`（Chart.js 4.4.1）在全部页面迁移到 ECharts 后已无引用，2026-10-21 删除。
 - 静态资源统一带 `Cache-Control: public, max-age=31536000, immutable`，URL 上是 `?v=<内容哈希>`
   （`jinja_env.globals["static_ver"]` / `vendor_ver`，见下条）。
