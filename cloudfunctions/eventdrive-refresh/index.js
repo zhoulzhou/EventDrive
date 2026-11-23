@@ -111,11 +111,16 @@ function bjtClock(ms) {
   return new Date((ms || Date.now()) + 8 * 3600 * 1000).toISOString().slice(11, 19);
 }
 
-/** 读 crawl_logs，返回「今天（北京时间）已落库」的 task 集合。 */
+/** 读 crawl_logs，返回「今天（北京时间）已落库」的 task 集合。
+ *
+ * 2026-11-23：服务端排除 instance_boot。boot 日志是沙箱每次回收都会写的，
+ * 原先「最近 60 行」很容易被它占满，把当天真正落库的域挤出窗口，导致误判
+ * 缺失并重复补跑。过滤后 60 行全是业务日志，足以覆盖多天，判定不会漏。
+ */
 async function loggedToday() {
   const r = await request(
     '/.cloud/database/rest/crawl_logs?select=crawl_time,task,item_count,status' +
-      '&order=crawl_time.desc&limit=60',
+      '&task=neq.instance_boot&order=crawl_time.desc&limit=60',
     { 'x-wb-webapp-access-key': KEY }
   );
   if (r.status !== 200) throw new Error('crawl_logs HTTP ' + r.status);

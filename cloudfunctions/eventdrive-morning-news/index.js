@@ -67,13 +67,18 @@ const POLL_MS = 20 * 1000;
 const START = Date.now();
 const elapsed = () => Math.round((Date.now() - START) / 1000);
 
-/** 读 crawl_logs，返回「今天（北京时间）已落库 / 失败」的域集合。 */
+/** 读 crawl_logs，返回「今天（北京时间）已落库 / 失败」的域集合。
+ *
+ * 2026-11-23：服务端排除 instance_boot，避免沙箱回收日志占满 limit=30 窗口、
+ * 把 news / market 的落库行挤出，导致早间轮误判缺数。
+ */
 async function readLanded() {
   const landed = {};
   const errors = {};
   if (!KEY) return { landed, errors };
   const r = await request(
-    '/.cloud/database/rest/crawl_logs?select=crawl_time,task,item_count,status&order=crawl_time.desc&limit=30',
+    '/.cloud/database/rest/crawl_logs?select=crawl_time,task,item_count,status' +
+      '&task=neq.instance_boot&order=crawl_time.desc&limit=30',
     { 'x-wb-webapp-access-key': KEY }
   );
   if (r.status !== 200) throw new Error('crawl_logs HTTP ' + r.status);

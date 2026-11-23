@@ -87,11 +87,17 @@ async function fire() {
   throw lastErr || new Error('点火失败');
 }
 
-/** 读 crawl_logs，判断今天（北京时间）主题资金是否已落库。 */
+/** 读 crawl_logs，判断今天（北京时间）主题资金是否已落库。
+ *
+ * 2026-11-23：改成服务端按 task 精确点查。原先取「最近 60 行」再在 JS 里
+ * 找 theme_capital，一旦当天 instance_boot 日志密集（沙箱频繁回收），刚写入的
+ * 落库行会被挤出窗口，云函数一路轮询到 260s deadline 误报「未落库」。
+ * 本域一天最多跑/补几次，取最近 10 行足够覆盖，也少扫行、少传行。
+ */
 async function loggedToday() {
   const r = await request(
     '/.cloud/database/rest/crawl_logs?select=crawl_time,task,item_count,status' +
-      '&order=crawl_time.desc&limit=60',
+      '&task=eq.' + DOMAIN + '&order=crawl_time.desc&limit=10',
     { 'x-wb-webapp-access-key': KEY }
   );
   if (r.status !== 200) throw new Error('crawl_logs HTTP ' + r.status);
