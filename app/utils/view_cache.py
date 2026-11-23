@@ -15,14 +15,10 @@
 
 1. 内存 ``_BUNDLES`` 存整页 payload，命中直接返回，**0 次云库往返**；
 2. 任何业务表写入经 ``cloud_db.clear_cache(table)`` 回调到这里，按依赖表
-   判定是否影响页面数据；影响则清内存 + bump per-key 版本号 + **一次**
-   ``DELETE`` 清空 view_snapshots（同轮 5s 内合并，避免抓取期反复删）；
-   写 ``crawl_logs`` 等无关表完全不触发，零额外开销；
-3. 冷启动内存为空时，**1 次主键点查**读回产物行即可复用，不再算指纹；
+   判定是否影响页面数据；影响则清内存 + bump per-key 版本号 + 清掉云库里
+   对应的产物行；写 ``crawl_logs`` 等无关表完全不触发，零额外开销；
+3. 冷启动内存为空时，一次批量点查读回全部产物行即可复用，不再算指纹；
 4. ETag 由纯内存版本号生成，**0 次云库往返**。
-
-于是指纹、双层 TTL、max_age 兜底、source_stamp 比对整体消失。云库里
-view_snapshots 永远只存「数据未变时」的产物，冷启动读到的必然有效。
 
 2026-11-22 二次重构（删页后收敛）
 --------------------------------
@@ -31,9 +27,33 @@ view_snapshots 永远只存「数据未变时」的产物，冷启动读到的�
 最新快照表。SCHEMA_VERSION 3 -> 4 让线上旧产物行一次性失效；历史表仍由
 刷新 Worker 逐日写入供分位窗口使用，但不再进入任何页面读路径。
 
+2026-11-23 修复「重构后页面变慢」
+--------------------------------
+上面的写法稳态确实 0 读库，但把成本从「稳态」搬到了「冷启动首访」：
+
+* 旧实现的 view_snapshots 行**常驻**，冷启动只需几次轻量点查就能复用；
+* 新实现一写业务表就 DELETE **全表**产物行（``_ALL_ROWS_FILTER``），刷新轮
+  结束 ``flush()`` 还无条件全删，于是云库里经常没有任何可恢复的产物；
+* 沙箱约每 7 分钟回收一次，之后每个页面首访只能走 ``builder()`` 现算
+  （5~10 次云库往返）+ 回写。稳态省下的 0.3s 网关 RTT 用户感知不到，
+  代价却全落在冷启动首访上 —— 主观上就是「重构后变慢了」。
+
+三处修正：
+
+1. **P0 精确删除**：只清「本次写真正影响」的 view_key。先轻量枚举云库里的
+   ``view_key``，按 ``_base()`` 匹配受影响页面，再用 ``in.(...)`` 一次删掉；
+   枚举失败则退回全表删（宁可多重建，也不能读到旧数据）。``flush()`` /
+   ``invalidate()`` 仍保留全删语义。
+2. **P1 批量预热**：冷启动后首次访问一次性 ``select`` 全表，把 5 个 key 的
+   产物一起读回内存，5 次点查 → 1 次往返。
+3. **P2 版本号持久化**：产物行 ``source_stamp`` 存该 key 的 ETag 版本号，
+   预热时一并恢复；``http_cache.etag()`` 先触发幂等 ``warmup()``，沙箱回收
+   前后 ETag 不变，冷启动首个请求仍可 304。
+
 一致性
 ------
-- 写业务表 → 内存清空 + 云库产物行清空 → 下次请求必然重建，不会读到旧值；
+- 写业务表 → 内存清空 + 云库对应产物行清空 → 下次请求必然重建，不会读到旧值；
+- 5s 合并窗口内靠内存 ``_invalidated`` 标记兜底，绝不恢复待删行；
 - 失败响应（status=error）不写产物，避免把错误页钉住；
 - 任何异常降级回 builder()，页面绝不 500；
 - 本地 SQLite 模式不依赖 view_snapshots，直接走 builder；
@@ -44,7 +64,7 @@ import logging
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, FrozenSet, Optional, Set
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set
 
 from app import cloud_db as _cdb
 
@@ -56,9 +76,6 @@ MAX_AGE_HOURS = 30  # 兼容旧签名保留；新实现靠「写后失效」保�
 
 # 页面 -> 依赖的业务表。只用于判断「这次写要不要让产物失效」，
 # **不再**对它们发任何指纹点查。
-# 2026-11-22 二次重构：下线「热度趋势 / 宏观趋势 / 指数预警」三页后，
-# 产物从 7 个 view_key 收敛到 5 个；两个 series 的批量历史表读取路径整体消失，
-# 剩余页面都只读各自的最新快照表，依赖表也随之精简。
 _STAMP_SOURCES: Dict[str, tuple] = {
     "stock_temp": (("stock_temp_indicators", "updated_at"),),
     "macro": (("macro_indicators", "updated_at"),),
@@ -84,6 +101,12 @@ _known_keys: Set[str] = set(_STAMP_SOURCES)
 _invalidated: Set[str] = set()
 _last_cloud_flush = 0.0
 _cloud_dirty = False
+# 待从云库删除的 view_key（完整 key，含参数后缀）
+_dirty_keys: Set[str] = set()
+# True = 下次清理删全表（flush / invalidate / 手动强刷）
+_flush_all = False
+# 冷启动批量预热是否已尝试过；只做一次，失败也降级为单 key 恢复
+_preheated = False
 
 
 def _utcnow_naive() -> datetime:
@@ -98,25 +121,78 @@ def _deps(view_key: str) -> FrozenSet[str]:
     return frozenset(t for t, _ in _STAMP_SOURCES.get(_base(view_key), ()))
 
 
+def _restore_version(key: str, raw: Any) -> None:
+    """从产物行 source_stamp 恢复 ETag 版本号，保证跨沙箱回收 ETag 不变。"""
+    try:
+        _VERSIONS[key] = int(raw)
+    except (TypeError, ValueError):
+        pass
+
+
+def _cloud_keys_for(bases: Set[str]) -> Optional[List[str]]:
+    """枚举云库里属于这些 base 的完整 view_key。
+
+    只 select 一列、不取 payload，成本远小于删全表后重建。返回 None 表示枚举
+    失败，调用方会退化为全表删（宁可多重建也不能恢复旧数据）。
+    """
+    try:
+        rows = _cdb.select(T_VIEW, columns="view_key", context="bundle:flush:keys")
+        keys: Set[str] = set()
+        for row in rows or []:
+            try:
+                key = row.to_dict().get("view_key")
+            except Exception:  # noqa: BLE001 —— 单行坏了不影响其余
+                continue
+            if key and _base(key) in bases:
+                keys.add(key)
+        return sorted(keys)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[bundle] 枚举产物 key 失败，退化为全表清理: %s", exc)
+        return None
+
+
 def _flush_cloud(force: bool = False) -> None:
-    """清掉云库里的产物行；同轮多次业务写合并成一次 DELETE。"""
-    global _last_cloud_flush, _cloud_dirty
+    """只清掉已失效的产物行；同轮多次业务写合并成一次 DELETE。"""
+    global _last_cloud_flush, _cloud_dirty, _flush_all
     now = time.time()
     with _lock:
         if not _cloud_dirty:
             return
         if not force and now - _last_cloud_flush < _FLUSH_WINDOW:
             return
+        all_rows = _flush_all
+        bases = {_base(k) for k in _dirty_keys}
         _cloud_dirty = False
+        _flush_all = False
+        _dirty_keys.clear()
         _last_cloud_flush = now
     if not _cdb.cloud_db_configured():
         return
+
+    if all_rows:
+        filters = dict(_ALL_ROWS_FILTER)
+    else:
+        if not bases:
+            return
+        keys = _cloud_keys_for(bases)
+        if keys is None:
+            filters = dict(_ALL_ROWS_FILTER)
+        elif not keys:
+            return  # 云库本来就没有这些 key 的产物
+        else:
+            filters = {"view_key": "in.(%s)" % ",".join(keys)}
     try:
         # representation=False：不回传整批行，省数据库 CPU 与流量
-        _cdb.delete(T_VIEW, filters=dict(_ALL_ROWS_FILTER),
+        _cdb.delete(T_VIEW, filters=filters,
                     representation=False, context="bundle:flush")
     except Exception as exc:  # noqa: BLE001 —— 缓存清理失败不能影响写操作
-        logger.debug("[bundle] 清理云库产物失败: %s", exc)
+        logger.warning("[bundle] 清理云库产物失败（下次请求重试）: %s", exc)
+        with _lock:
+            _cloud_dirty = True
+            if all_rows:
+                _flush_all = True
+            else:
+                _dirty_keys.update(bases)
 
 
 def invalidate_stamp_cache(table: Optional[str] = None) -> int:
@@ -127,6 +203,7 @@ def invalidate_stamp_cache(table: Optional[str] = None) -> int:
     - ``table=None``（手动强刷）→ 全失效；
     - 清内存 + bump ETag 版本 + 标记云库待清（同轮合并成一次 DELETE）。
     """
+    global _cloud_dirty, _flush_all
     if table == T_VIEW:
         return 0
     if table is not None and table not in _ALL_DEP_TABLES:
@@ -140,15 +217,17 @@ def invalidate_stamp_cache(table: Optional[str] = None) -> int:
             _BUNDLES.pop(k, None)
             _VERSIONS[k] = _VERSIONS.get(k, 0) + 1
             _invalidated.add(k)
-        global _cloud_dirty
+            _dirty_keys.add(k)
         _cloud_dirty = True
+        if table is None:
+            _flush_all = True
     _flush_cloud()
     return len(victims)
 
 
 def _read(view_key: str) -> Optional[Dict[str, Any]]:
     rows = _cdb.select(
-        T_VIEW, columns="payload,schema_version",
+        T_VIEW, columns="payload,schema_version,source_stamp",
         filters={"view_key": f"eq.{view_key}"}, limit=1,
         context="bundle:read",
     )
@@ -157,18 +236,65 @@ def _read(view_key: str) -> Optional[Dict[str, Any]]:
 
 def _write(view_key: str, payload: Any) -> None:
     text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
+    with _lock:
+        version = _VERSIONS.get(view_key, 0)
     _cdb.upsert(T_VIEW, [{
         "view_key": view_key,
         "payload": text,
-        "source_stamp": "",
+        # P2：把 ETag 版本号随产物一起持久化，冷启动预热时恢复
+        "source_stamp": str(version),
         "built_at": _utcnow_naive().isoformat(sep=" ", timespec="seconds"),
         "schema_version": SCHEMA_VERSION,
     }], on_conflict="view_key", context="bundle:write")
 
 
+def warmup() -> None:
+    """冷启动后把云库产物一次性读回内存（最多一次云库往返）。
+
+    在 ``http_cache.etag()`` 里先行调用：ETag 版本号也在这一步恢复，否则沙箱
+    回收后 ``_VERSIONS`` 归零会让首个请求必返 200 全量。持锁做 IO 是为了让
+    并发首访串行等待，避免每个页面各自发一次点查。
+    """
+    global _preheated
+    with _lock:
+        if _preheated or _BUNDLES:
+            _preheated = True
+            return
+        _preheated = True
+        if not _cdb.cloud_db_configured():
+            return
+        try:
+            _flush_cloud()
+            rows = _cdb.select(
+                T_VIEW, columns="view_key,payload,schema_version,source_stamp",
+                context="bundle:warmup",
+            )
+            for row in rows or []:
+                try:
+                    r = row.to_dict()
+                except Exception:  # noqa: BLE001
+                    continue
+                key = r.get("view_key")
+                if not key or r.get("schema_version") != SCHEMA_VERSION:
+                    continue
+                # 待删行一律不恢复；等合并窗口把它清掉后由 builder 重算
+                if key in _invalidated or not r.get("payload"):
+                    continue
+                try:
+                    payload = json.loads(r["payload"])
+                except Exception:  # noqa: BLE001
+                    continue
+                _BUNDLES[key] = payload
+                _known_keys.add(key)
+                _restore_version(key, r.get("source_stamp"))
+        except Exception as exc:  # noqa: BLE001 —— 产物层不能让整页 500
+            logger.warning("[bundle] 批量预热失败，降级为单 key 恢复: %s", exc)
+
+
 def get_or_build(view_key: str, builder: Callable[[], Any],
                  *, max_age_hours: float = MAX_AGE_HOURS) -> Any:
     """命中内存产物则直接返回，否则先点查云库、再降级 builder() 现算。"""
+    warmup()
     with _lock:
         _known_keys.add(view_key)
         if view_key in _BUNDLES:
@@ -187,6 +313,7 @@ def get_or_build(view_key: str, builder: Callable[[], Any],
                 payload = json.loads(row["payload"])
                 with _lock:
                     _BUNDLES[view_key] = payload
+                    _restore_version(view_key, row.get("source_stamp"))
                 return payload
         except Exception as exc:  # noqa: BLE001 —— 产物层不能让整页 500
             logger.warning("[bundle] %s 产物不可用，降级实时计算: %s", view_key, exc)
@@ -202,6 +329,13 @@ def get_or_build(view_key: str, builder: Callable[[], Any],
     with _lock:
         _BUNDLES[view_key] = payload
         _invalidated.discard(view_key)
+        # 新产物已写回，别让 5s 合并窗口里的 DELETE 把它误删。
+        # 当前每个 base 只有一个实际 key（a_share: / hotspot_trend:60 /
+        # theme_capital:latest），按 base 清理是安全的。
+        base = _base(view_key)
+        for k in list(_dirty_keys):
+            if _base(k) == base:
+                _dirty_keys.discard(k)
     return payload
 
 
@@ -209,7 +343,8 @@ def peek_stamp(view_key: str) -> str:
     """给 ETag 用的纯内存版本号：0 次云库往返、0 次点查。
 
     写业务表时 ``invalidate_stamp_cache`` 会 bump 版本，抓取后 ETag 必然变化，
-    不会把旧页面钉在 304 里。
+    不会把旧页面钉在 304 里。版本号随产物行写进 ``source_stamp``，冷启动
+    ``warmup()`` 会恢复，因此沙箱回收前后保持一致。
     """
     with _lock:
         return "%s.%s" % (SCHEMA_VERSION, _VERSIONS.get(view_key, 0))
@@ -217,14 +352,16 @@ def peek_stamp(view_key: str) -> str:
 
 def invalidate(view_key: Optional[str] = None) -> int:
     """手动失效（可选）。view_key 为空则清空全部产物，用于口径变更后强制重建。"""
+    global _cloud_dirty, _flush_all
     with _lock:
         victims = ([view_key] if view_key else list(_known_keys))
         for k in victims:
             _BUNDLES.pop(k, None)
             _VERSIONS[k] = _VERSIONS.get(k, 0) + 1
             _invalidated.add(k)
-        global _cloud_dirty
+            _dirty_keys.add(k)
         _cloud_dirty = True
+        _flush_all = True
     _flush_cloud(force=True)
     return len(victims)
 
@@ -235,14 +372,16 @@ def flush() -> None:
     刷新轮的语义就是「本轮所有页面数据都失效」；无条件清能保证下一次冷启动
     绝不会读到刷新前的旧快照。内存产物在写业务表时已精确失效，页面不受影响。
     """
-    global _cloud_dirty
+    global _cloud_dirty, _flush_all
     with _lock:
         _cloud_dirty = True
+        _flush_all = True
+        _dirty_keys.clear()
     _flush_cloud(force=True)
 
 
 def stats() -> Dict[str, Any]:
-    """诊断用：内存产物数量与版本。"""
+    """诊断用：内存产物数量、版本与预热/清理状态。"""
     with _lock:
         return {
             "schema_version": SCHEMA_VERSION,
@@ -251,4 +390,7 @@ def stats() -> Dict[str, Any]:
             "versions": dict(_VERSIONS),
             "invalidated": sorted(_invalidated),
             "cloud_dirty": _cloud_dirty,
+            "dirty_keys": sorted(_dirty_keys),
+            "flush_all": _flush_all,
+            "preheated": _preheated,
         }

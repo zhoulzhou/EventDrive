@@ -2,6 +2,7 @@
 
 页面只发一个请求（``GET /api/hotspot/today``）拿整份日报 —— 定调、主线、榜单、
 资金地图、时间轴都在同一个 payload 里，理由见 app/utils/hotspot.py 顶部注释。
+2026-11-23 P3 起 ``llm_config`` 配置掩码也并进这一个响应，首屏真正只剩一次请求。
 """
 
 import logging
@@ -39,6 +40,10 @@ def get_hotspot(date: Optional[str] = Query(None, description="交易日 YYYY-MM
 
     没有数据时返回 ``status="empty"`` 而不是 404 —— 上线首日、或收盘轮还没跑完时，
     页面需要区分「这一天还没生成」和「接口挂了」，前端据此显示不同的空态文案。
+
+    2026-11-23 P3：把 ``llm_config``（纯内存的配置掩码）一并回传，页面首屏
+    从「today + llm-config 两个并发请求」收敛成这一个，省一次网关 RTT。
+    ``GET /api/hotspot/llm-config`` 仍保留给其它调用方，POST 保存 Key 不变。
     """
     db = SessionLocal()
     try:
@@ -50,12 +55,14 @@ def get_hotspot(date: Optional[str] = Query(None, description="交易日 YYYY-MM
         except Exception:  # noqa: BLE001
             pass
 
+    llm_config = llm_mod.config_view()
     if not record:
         return {
             "status": "empty",
             "message": "还没有生成热点日报。收盘轮（21:34）跑完会自动生成，"
                        "也可以在页面上点「重新生成」。",
             "dates": dates,
+            "llm_config": llm_config,
         }
 
     payload = record["payload"]
@@ -65,6 +72,7 @@ def get_hotspot(date: Optional[str] = Query(None, description="交易日 YYYY-MM
         "generated_at": payload.get("generated_at"),
         "dates": dates,
         "payload": payload,
+        "llm_config": llm_config,
     }
 
 

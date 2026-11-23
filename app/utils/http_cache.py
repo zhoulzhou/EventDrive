@@ -10,7 +10,10 @@ max-age，用户在窗口内会继续看到旧读数，还得解释「等一会�
 - `private`：登录态数据，禁止共享代理缓存。
 - ETag 由 view_key + 产物格式版本 + **纯内存**的产物版本号组成，数据写入时
   `invalidate_stamp_cache()` 会 bump 版本号，抓取落库后必然变化。生成 ETag
-  不再产生任何云库往返，也不会把旧页面钉死。
+  不再产生任何云库往返，也不会把旧页面钉死。版本号同时写进产物行的
+  `source_stamp`，冷启动 `warmup()` 会恢复，所以沙箱回收前后 ETag 一致。
+- `etag()` 先调 `view_cache.warmup()`（幂等，冷启动仅一次批量读），保证算
+  tag 之前版本号已恢复；否则回收后首个请求会误判成「数据变了」返 200。
 - 计算产物失败时返回 status=error 且不落内存/云库，`apply_for` 会对错误响应
   挂 no-store，避免 304 把失败页缓存住。
 
@@ -28,6 +31,9 @@ CACHE_CONTROL = "private, no-cache, must-revalidate"
 
 
 def etag(view_key: str, extra: str = "") -> str:
+    # 冷启动后先批量恢复产物与 ETag 版本号：不这样做 _VERSIONS 归零，
+    # 浏览器带的旧 ETag 对不上，首个请求必返 200 全量（20~60 KB）。
+    view_cache.warmup()
     raw = "%s|v%s|%s|%s" % (view_key, view_cache.SCHEMA_VERSION, extra,
                              view_cache.peek_stamp(view_key))
     return '"' + hashlib.md5(raw.encode("utf-8")).hexdigest()[:16] + '"'

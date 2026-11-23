@@ -1,16 +1,18 @@
 /* ==========================================================================
    今日热点（/today）
    --------------------------------------------------------------------------
-   数据只有一次请求：GET /api/hotspot/today（整份日报在 payload 里）。
+   数据只有一次请求：GET /api/hotspot/today（整份日报在 payload 里，
+   2026-11-23 P3 起连 llm_config 配置掩码也一并回传，首屏不再发第二个请求）。
    区块顺序与后端 payload 字段一一对应：
      tone / verdict  →  A 今日定调
-     llm_summary     →  A2 AI 盘面归因（另有一个 llm-config 请求）
+     llm_summary     →  A2 AI 盘面归因
      themes          →  B 今日主线
      stocks/boards   →  C 热股三榜、D 资金地图
      timeline        →  E 今日大事
 
    AI 归因按交易日缓存在 payload.llm_summary 里（version>=2 才是新版），
-   页面只读快照；只有「生成 / 重新生成」才调模型，配置状态单独走 llm-config。
+   页面只读快照；只有「生成 / 重新生成」才调模型，配置状态来自同一响应的
+   llm_config（GET /api/hotspot/llm-config 端点保留但不参与首屏）。
    新版读全量原始证据 + 近 5 日档案、两轮自检，输出反常信号/归因假设/验证清单。
    ========================================================================== */
 (function () {
@@ -20,7 +22,7 @@
         payload: null,
         busy: false,
         llm: {
-            config: null,      // GET /api/hotspot/llm-config 的结果（不含完整 Key）
+            config: null,      // /api/hotspot/today 的 llm_config（不含完整 Key）
             ready: false,
             busy: false,
             error: "",
@@ -498,16 +500,11 @@
         });
     }
 
-    async function loadLlmConfig() {
-        try {
-            var resp = await fetchWithAuth("/api/hotspot/llm-config");
-            state.llm.config = await resp.json();
-        } catch (err) {
-            state.llm.config = { configured: false, model: "deepseek-flash" };
-            state.llm.error = "配置状态读取失败：" + (err && err.message ? err.message : "网络异常");
-        }
+    // 2026-11-23 P3：配置状态已并入 /api/hotspot/today 的 llm_config 字段，
+    // 首屏不再单独发 GET /api/hotspot/llm-config（该端点保留给其它调用方）。
+    function applyLlmConfig(cfg) {
+        state.llm.config = cfg || { configured: false, model: "deepseek-flash" };
         state.llm.ready = true;
-        renderLlmCard();
     }
 
     async function doLlmGenerate(force) {
@@ -656,6 +653,7 @@
         try {
             var resp = await fetchWithAuth("/api/hotspot/today");
             var data = await resp.json();
+            applyLlmConfig(data.llm_config);
             notice("", "");
 
             if (data.status !== "ok") {
@@ -669,6 +667,7 @@
                 + (data.generated_at ? " · 生成于 " + data.generated_at : "");
             render(data.payload);
         } catch (err) {
+            applyLlmConfig(null);
             notice("error", err && err.message ? err.message : "加载失败");
             $("thRoot").innerHTML = '<div class="th-empty"><h3>加载失败</h3>'
                 + "<p>请稍后刷新页面重试。</p></div>";
@@ -714,6 +713,5 @@
         var btn = $("thRefresh");
         if (btn) btn.addEventListener("click", doRefresh);
         load();
-        loadLlmConfig();
     });
 })();
