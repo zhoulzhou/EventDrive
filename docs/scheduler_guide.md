@@ -144,23 +144,27 @@ GET  /api/crawl/daily-status                     # 查进度
 
 ### 指标与数据源
 
-四个指标**保持海外数据源不变**：
+六个指标**保持海外数据源不变**（2026-11-23 起统一一轮抓取、统一美股收盘口径）：
 
 | 指标 | 代码 | 主源 | 备用源 |
 |------|------|------|--------|
-| 纳斯达克100指数 | `NASDAQ100` | Nasdaq 官方实时报价 `api.nasdaq.com` | FRED（NASDAQ100） |
-| VIX恐慌指数 | `VIXCLS` | CBOE 官方历史 CSV | — |
-| 美债2年期收益率 | `DGS2` | 美国财政部每日收益率 CSV | FRED（DGS2） |
-| 美债10年期收益率 | `DGS10` | 美国财政部每日收益率 CSV | FRED（DGS10） |
+| 纳斯达克100指数 | `NASDAQ100` | Nasdaq 官方实时报价 `api.nasdaq.com` | 腾讯 / 东财 / FRED |
+| VIX恐慌指数 | `VIXCLS` | CBOE 官方历史 CSV | CBOE 延时报价 / FRED |
+| 美债2年期收益率 | `DGS2` | 美国财政部每日收益率 CSV | 东财 / FRED |
+| 美债10年期收益率 | `DGS10` | 美国财政部每日收益率 CSV | 东财 / FRED |
+| COMEX黄金 | `GOLD` | 新浪外盘日K | — |
+| 比特币 | `BTC` | 新浪 `btc_btcbtcusd` 快照 | — |
 
 > 这组指标按用户要求**不替换为国内源**。均为境外接口，抓取需服务器能访问外网。
+> 黄金/比特币虽是新浪源，但也按美股交易日历落库；`expected` 之后的数据不写，
+> 非收盘窗口不用实时价覆盖已有收盘值。
 
 ### 流程
 
 1. 调度器触发 `crawl_market_data()`
-2. `refresh_market_data()` 判断美股是否交易日（`_is_us_market_open` 排除周末与美国主要节假日，含复活节算法推算耶稣受难日）
-3. 按指标的 `source` 分发：nasdaq / cboe / treasury；主源无有效值时回退 FRED
-4. 写入 `market_prices` 表（`symbol` + `date` 唯一约束），数据未变化时跳过重复落库
+2. `refresh_market_data()` 用 `latest_closed_session()` 定本轮唯一目标交易日（`_is_us_market_open` 排除周末与美国主要节假日，含复活节算法推算耶稣受难日）
+3. 六个指标并发抓取，各自按降级链取数；来源返回的目标日之后的点直接丢弃
+4. 写入 `market_prices` 表（`symbol` + `date` 唯一约束）：只写缺失日期；目标日已在库且不在美东 16:05 收盘窗口内时不覆盖
 5. 落库后调用 `advance()` 推进峰值回撤策略状态
 6. 页面 `/api/market` 从数据库读取；库为空时兜底实时抓取一次
 

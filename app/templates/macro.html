@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}宏观指标 - 市场总览{% endblock %}
+{% block title %}宏观热度 - 市场总览{% endblock %}
 
 {% block head %}
 <link rel="stylesheet" href="/static/css/macro.css?v={{ static_ver or 0 }}">
@@ -9,7 +9,7 @@
 {% block content %}
 <div class="page-header macro-header">
     <div class="macro-header-top">
-        <h1>宏观指标</h1>
+        <h1>宏观热度</h1>
         <div class="macro-toolbar">
             <span id="macroUpdated" class="macro-updated">加载中…</span>
             <button id="macroRefresh" class="btn btn-primary">刷新数据</button>
@@ -33,7 +33,7 @@
 
 <div id="macroNotice"></div>
 <div id="macroRoot">
-    <div class="loading">正在加载宏观指标…</div>
+    <div class="loading">正在加载宏观热度…</div>
 </div>
 <div class="macro-crosslink">
     <a href="/macro-trend">历史曲线与走势图在这里 →  宏观趋势</a>
@@ -222,7 +222,7 @@ const PLAYBOOK_CORE = [
 const PLAYBOOK_RULES = [
     { title: "频率对齐", body: "日频指标盯「异动」（偏离、跳空），月度指标盯「趋势」（连续两个月同向才算数）。频率混着看最容易自己骗自己。" },
     { title: "背离优先", body: "单指标别急着下结论，看跨维度背离 —— 例如「资金松 vs 信用紧」这种背离，才是最有信息量的时刻。" },
-    { title: "周期拉长", body: "宏观指标月度波动大，至少看 3 个月滚动方向，别被单月数据带节奏。" }
+    { title: "周期拉长", body: "宏观热度月度波动大，至少看 3 个月滚动方向，别被单月数据带节奏。" }
 ];
 
 const PLAYBOOK_SOURCES = [
@@ -586,7 +586,7 @@ async function loadMacro(force) {
             btn.disabled = true; btn.textContent = "加载中…";
             const response = await fetchWithAuth("/api/macro");
             const data = await response.json();
-            if (data.status !== "ok") throw new Error(data.message || "获取宏观指标失败");
+            if (data.status !== "ok") throw new Error(data.message || "获取宏观热度失败");
             render(data);
             btn.disabled = false; btn.textContent = "刷新数据";
             return;

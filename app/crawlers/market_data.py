@@ -21,9 +21,13 @@
 - 比特币（BTC/USD，美元）
     1. ``btc_sina``      新浪 btc_btcbtcusd 实时报价，日期归一到最近已收盘交易日
 
-黄金/比特币与其它指标同页展示，统一按美股交易日历落库：黄金只走日K
-（新浪实时快照的日期是北京时间，周五盘后价会被标成周六，故不用）；
+黄金/比特币与其它指标同页展示，**六个指标统一在一轮、美股收盘后抓取落库**：
+黄金只走日K（新浪实时快照的日期是北京时间，周五盘后价会被标成周六，故不用）；
 比特币虽 7x24 交易，但日期也归到 ``latest_closed_session()``，周末不产生新日期。
+
+任何来源返回晚于最近已收盘交易日（expected）的点都直接丢弃；盘中/盘前手动刷新
+不得用实时价覆盖该交易日已有收盘值（2026-11-23 GOLD 被写成当日、BTC 被实时价
+覆盖 11-20 收盘价后修复）。只有真正收盘后才允许写入 expected 当日的值。
 
 为什么要降级链（2026-10-31 排查结论）：
   原先 NDX 只有 api.nasdaq.com + FRED 两条腿，两条腿同时不通时 NDX 会**连续多日停更**
@@ -35,8 +39,9 @@
 - 页面接口从数据库读取，直接访问外部源的只有 /api/market/sources 探针（诊断用）。
 
 补漏（catch-up）：
-  源返回的不止一个点（CSV / 日线），落库时只写「比库里最新日期更新」的那些点，
-  所以任何一天断掉，下一次抓取会自动把缺口补齐，并按日期顺序推进峰值回撤状态。
+  源返回的不止一个点（CSV / 日线），落库时只写库里还没有的日期（含中间缺口），
+  并按时段规则放行「最近已收盘交易日」；断掉的历史日会在下一次抓取时补齐，
+  峰值回撤状态按日期顺序推进。
 """
 import asyncio
 import calendar
@@ -220,6 +225,18 @@ def latest_closed_session(now_et: Optional[datetime] = None) -> str:
             return d.isoformat()
         d -= timedelta(days=1)
     return d.isoformat()
+
+
+def in_post_close_window(expected: str, now_et: Optional[datetime] = None) -> bool:
+    """当前是否处于 expected 这个交易日的「收盘后」写入窗口。
+
+    常态定时点是北京时间 09:15 = 美东前一日 21:15，此时 ``now_et.date()``
+    与 expected 相同且已过 16:05；美东盘前/盘中（含周末）则为 False，
+    实时报价不得冒充该交易日的收盘价。
+    """
+    now_et = now_et or datetime.now(US_EASTERN)
+    return (now_et.date().isoformat() == expected
+            and now_et.time() >= dtime(16, 5))
 
 
 async def _get_limited(url: str, **kwargs) -> httpx.Response:
@@ -585,11 +602,6 @@ SERIES = [
     },
 ]
 
-# 黄金/比特币已按美股交易日历归一（黄金走日K、比特币按 latest_closed_session），
-# 周末刷新也只会覆盖最近交易日、不产生新日期。核心指标已齐时只单独刷这两个，
-# 省掉十几个美股来源的往返；定时任务照常驱动，无需手动补数。
-EXTRA_SYMBOLS = {"GOLD", "BTC"}
-
 # 单次抓取任务要预留的开始标记（重置每个 host 的单次请求计数）
 _ALL_SOURCE_URLS = {
     "nasdaq_api": NASDAQ_URL,
@@ -630,18 +642,29 @@ async def _collect_points(
         except Exception as e:  # noqa: BLE001 - 任何异常都只降级，不中断整轮
             points, error = [], f"{type(e).__name__}: {e}"
 
-        for p in points:
-            if p:
-                merged.setdefault(p["date"], p["value"])
+        # 统一收盘口径：任何来源都不允许写入晚于最近已收盘交易日的点。
+        # 新浪黄金日K的日期是北京时间，美东盘前就会带出「当日」；历史库里
+        # 这种未收盘值必须在这里被挡掉，而不是等落库后再清理。
+        usable = [p for p in points if p and (not expected or p["date"] <= expected)]
+        dropped = len(points) - len(usable)
+        for p in usable:
+            merged.setdefault(p["date"], p["value"])
 
         trail.append({
             "source": sid,
             "source_name": SOURCE_NAMES.get(sid, sid),
-            "points": len(points),
-            "latest": points[-1]["date"] if points else None,
+            "points": len(usable),
+            "latest": usable[-1]["date"] if usable else None,
+            "raw_latest": points[-1]["date"] if points else None,
+            "future_dropped": dropped,
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
             "error": error,
         })
+        if dropped:
+            logger.info(
+                f"{series['name']}: 来源 {sid} 丢弃 {dropped} 个晚于已收盘日 "
+                f"{expected} 的点（源最新 {points[-1]['date'] if points else '-'}）"
+            )
         if error:
             logger.warning(f"{series['name']}: 来源 {sid} 失败（{error}），尝试下一个来源")
         else:
@@ -700,30 +723,59 @@ async def fetch_fred_prices() -> List[Dict[str, Any]]:
     return await fetch_market_points()
 
 
-def save_market_prices(items: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """把抓到的点按 (symbol, date) 落库，只写「比库里最新日期更新」的部分。
+def save_market_prices(items: List[Dict[str, Any]], expected: Optional[str] = None) -> Dict[str, Any]:
+    """把抓到的点按 (symbol, date) 落库，只写库里还没有的日期。
 
     同步函数，供 asyncio.to_thread 调用。
 
-    补漏逻辑：每个指标本次可能带回多个交易日（CSV / 日线），只写库里还没有的
-    那些日期，并按日期升序逐条推进峰值回撤状态 —— 这样断掉的那几天会在下一次
-    抓取时自动补齐，峰值/回撤也不会因为跳日而算错。
+    收盘口径（第二道闸，_collect_points 已过滤一次）：
+    - 日期 > expected（最近已收盘交易日）的点一律不写：新浪黄金日K的日期是
+      北京时间，美东盘前就会带出未收盘的「当日」；
+    - 日期 == expected 且不在美东 16:05 后的收盘窗口内：库里已有该日则不覆盖，
+      避免 BTC 这类实时报价用盘中价改掉已落库的收盘价；该日缺失时仍允许补漏。
+    - 更早的日期按补漏逻辑照常写入。
     """
     db = SessionLocal()
     summary: Dict[str, Any] = {"saved": 0, "per_symbol": {}}
     try:
+        expected = expected or latest_closed_session()
+        post_close = in_post_close_window(expected)
         cutoff = (datetime.now(US_EASTERN).date() - timedelta(days=60)).isoformat()
         existing = crud.get_market_dates_since(db, cutoff)
         for item in items:
-            points = item.get("points") or []
+            have = existing.get(item["symbol"]) or set()
+            raw_points = item.get("points") or []
+            skipped_future: List[str] = []
+            skipped_preopen: List[str] = []
+            points: List[Dict[str, Any]] = []
+            for p in raw_points:
+                if not p or not p.get("date"):
+                    continue
+                if p["date"] > expected:
+                    skipped_future.append(p["date"])
+                elif p["date"] == expected and not post_close and p["date"] in have:
+                    skipped_preopen.append(p["date"])
+                else:
+                    points.append(p)
+            if skipped_future or skipped_preopen:
+                logger.info(
+                    f"  - {item['name']}: 收盘口径过滤 未来日期 {len(skipped_future)} 条"
+                    f"（{','.join(skipped_future[:3]) or '-'}）"
+                    f"/ 盘前盘中覆盖 {len(skipped_preopen)} 条"
+                )
             if not points:
-                logger.info(f"  - {item['name']}: 所有来源均无数据，跳过落库")
-                summary["per_symbol"][item["symbol"]] = {"added": 0, "latest": None}
+                logger.info(f"  - {item['name']}: 无可落库数据（收盘口径过滤后为空），跳过")
+                summary["per_symbol"][item["symbol"]] = {
+                    "added": 0, "latest": max(have) if have else None,
+                }
                 continue
 
-            have = existing.get(item["symbol"]) or set()
-            # 缺的点分两种：比库里最新日期新的（尾部缺口），以及中间断掉的那几天
-            missing = [p for p in points if p["date"] not in have]
+            # 缺的点分两种：比库里最新日期新的（尾部缺口），以及中间断掉的那几天。
+            # 收盘窗口内 expected 当日即使已有旧值也允许覆盖（修正盘中临时值）。
+            missing = [
+                p for p in points
+                if p["date"] not in have or (post_close and p["date"] == expected)
+            ]
             last = max(have) if have else None
             trailing = [p for p in missing if not last or p["date"] > last]
             if not missing:
@@ -783,72 +835,28 @@ def _source_label(items: List[Dict[str, Any]]) -> str:
     return " · ".join(parts)
 
 
-async def _db_dates_since(since: str) -> Dict[str, set]:
-    """读库内 since 之后各指标已落库的日期集合（云库/本地都走 crud，避免裸 SQLAlchemy 读空）。"""
-    def _run() -> Dict[str, set]:
-        db = SessionLocal()
-        try:
-            return crud.get_market_dates_since(db, since)
-        finally:
-            db.close()
-    return await asyncio.to_thread(_run)
-
-
-def recent_sessions(expected: str, n: int = 5) -> List[str]:
-    """从 expected（最近已收盘交易日）往前取 n 个交易日，用于判断「最近这段是否齐」。"""
-    out: List[str] = []
-    d = date.fromisoformat(expected)
-    while len(out) < n:
-        if _is_us_market_open(d):
-            out.append(d.isoformat())
-        d -= timedelta(days=1)
-    return out
-
-
 async def refresh_market_data(force: bool = False) -> Dict[str, Any]:
-    """抓取全市场指标并落库（按 symbol+date 累积历史），返回原始数据供日志使用。
+    """六个指标在同一轮、按美股收盘口径抓取并落库，返回原始数据供日志使用。
 
     Args:
-        force: True 时不做「数据已最新」的短路，强制把所有来源走一遍（补漏用）。
+        force: 保留参数兼容现有 API/调用方（此前用于跳过「已最新」短路）。
+               现在没有短路，恒抓全量；是否放行最近交易日由收盘窗口决定，
+               force 不会绕过收盘口径。
     """
     expected = latest_closed_session()
-    # 「最近 5 个交易日是否齐」比「最新日期够不够新」更严格：
-    # 中间断一天（某天抓取失败、之后又恢复）不会被误判为「已最新」。
-    # ⚠ recent_sessions() 是**从新到旧**排列，sessions[0] 是最新那天；
-    #   取 cutoff 必须用 min()，否则 cutoff = 最新日期，判断恒为「不齐」，
-    #   跳过逻辑等于没写（2026-10-31 修）。
-    sessions = recent_sessions(expected, 5)
-    oldest = min(sessions)
-
-    # 核心美股指标按「最近 5 个交易日是否齐」决定是否抓；黄金/比特币已归到
-    # 交易日口径，核心指标已齐时只单独刷这两个（周末刷新只覆盖最近交易日）。
-    extras_only = False
-    if not force:
-        try:
-            have = await _db_dates_since(oldest)
-        except Exception as e:  # noqa: BLE001 - 读库失败不影响抓取
-            logger.warning(f"读取库内已有日期失败，按需抓取处理: {e}")
-            have = {}
-        missing = [
-            s["symbol"] for s in SERIES
-            if s["symbol"] not in EXTRA_SYMBOLS
-            and not set(sessions) <= (have.get(s["symbol"]) or set())
-        ]
-        if not missing:
-            extras_only = True
-            logger.info(f"核心指标最近 5 个交易日已齐（{oldest}~{expected}），仅刷新黄金/比特币")
-        else:
-            logger.info(f"市场行情待补: {', '.join(missing)}（目标 {expected}）")
+    post_close = in_post_close_window(expected)
+    logger.info(
+        f"全球行情统一抓取：目标交易日 {expected}，"
+        f"{'收盘后窗口，可写当日' if post_close else '非收盘窗口，仅补历史缺口'}"
+    )
 
     # 标记一次完整抓取任务：重置各 host 的单次计数
     limiter = get_limiter()
     for url in _ALL_SOURCE_URLS.values():
         limiter.begin_run(url)
 
-    items = await fetch_market_points(
-        expected, only_symbols=EXTRA_SYMBOLS if extras_only else None
-    )
-    summary = await asyncio.to_thread(save_market_prices, items)
+    items = await fetch_market_points(expected)
+    summary = await asyncio.to_thread(save_market_prices, items, expected)
     return {
         "items": items,
         "summary": summary,

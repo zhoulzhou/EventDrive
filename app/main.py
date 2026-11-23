@@ -440,7 +440,7 @@ _PAGE_LINKS = [
     ("/a-share", "股市行情"),
     ("/finance", "财务"),
     ("/valuation", "估值"),
-    ("/macro", "宏观指标"),
+    ("/macro", "宏观热度"),
     ("/stock-temp", "股市热度"),
 ]
 
