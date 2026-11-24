@@ -540,7 +540,8 @@ def _refresh_theme_capital_sync() -> dict:
 async def refresh_theme_capital(session: str = "manual"):
     """生成主题资金快照（算力 / 人形机器人两条链），落 theme_capital_snapshots。
 
-    抓成分股历史约需 30~50s，是慢活，单独成域、失败记 failed 不影响其它域。
+    只抓 20 只代表股当日行情 + 涨停池（2026-11-24 起不再抓逐股历史，
+    原先 51 只串行 260s 超时），单独成域、失败记 failed 不影响其它域。
     """
     if not check_task_allowed("theme_capital"):
         log_crawl("主题资金：已达今日配额或正在运行，跳过")
@@ -672,7 +673,7 @@ async def close_session():
     **不含财务指标**：财务是按股票代码逐只查询的（无法全市场抓取），
     耗时且低频，改为在财务页面手动抓取（POST /api/finance/fetch）。
 
-    **不含主题资金**（2026-11-22 拆出）：单跑约 40~50s，排在最后时进程常被沙箱
+    **不含主题资金**（2026-11-22 拆出）：原先逐只抓历史约 40~50s，排在最后时进程常被沙箱
     回收、日志都不留（11-18~20 连续缺数）。改由独立云函数
     `eventdrive-theme-capital` 在 22:10 单独点火。
     """
@@ -731,8 +732,9 @@ async def close_session():
                          item_count=0, status="failed", error_message=str(e)[:500])
 
     # 主题资金（算力 / 人形机器人产业链）已于 2026-11-22 从收盘轮拆出，改由独立云函数
-    # eventdrive-theme-capital 在 22:10 单独点火。原因：它要抓 50 只成分股历史资金流
-    # （40+ 次 HTTP + 限流间隔，单跑约 40~50s），排在收盘轮最后时，
+    # eventdrive-theme-capital 在 22:10 单独点火。原因：它原先要逐只抓成分股历史
+    # 资金流（50 只串行 40+ 次 HTTP，单跑约 40~50s；11-24 改为只抓 20 只当日数据、
+    # 不再抓历史，但独立时间窗仍保留），排在收盘轮最后时，
     # 进程常在它跑完前就被沙箱回收——连 failed 日志都来不及写（11-18~20 连续缺数）。
     # 拆出后独立进程、独立时间窗，不再受收盘轮 800s deadline 收尾调度影响。
     # 单域补跑入口仍保留在 crawl.py:_DOMAIN_TASKS（?domains=theme_capital）。

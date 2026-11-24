@@ -11,20 +11,21 @@
     · 「算力产业链」「人形机器人产业链」在东财里不是单一板块，分散在光模块、AI 芯片、
       服务器、减速器、丝杠等多个二级行业里。显式维护两条篮子（带细分环节标签），
       才能回答「这条链里谁在吸金、谁在失血」，而不是笼统一个板块数字。
-    · 板块资金流历史（fflow/daykline 的 90.BKxxxx）实测取不到，所以「净流入趋势」用
-      成分股各自的历史主力净额（fflow/daykline，push2his 域名可用）按同法求和 ——
-      篮子固定，跨日可比。
+    · 「净流入趋势」不抓个股历史（fflow/daykline 逐只请求是 260s 超时主因）：
+      每天落一张快照，API 层从已落库快照的链净额累积出曲线。篮子固定，跨日可比。
 
-**请求清单**（都在后台线程跑，不占反代 60s）
-    1. ulist.np/get × ceil(成分股/每批)  —— 当日现价/涨跌/主力净额（一次可查多只）
+**请求清单**（都在后台线程跑，不占反代 60s；2026-11-24 起只有外部 2 路）
+    1. ulist.np/get × ceil(成分股/每批)  —— 当日现价/涨跌/主力净额（20 只分 2 批）
     2. push2ex getTopicZTPool × 1      —— 涨停池，按成分股代码筛出这两条链的涨停龙头
-    3. fflow/daykline × 成分股数        —— 近 N 日主力净额历史（趋势曲线）
-    4. 库内 news（当日）+ 近几日快照    —— 相关新闻时间轴 / LLM 跨日档案
+    3. 库内 news（当日）                —— 相关新闻时间轴
 
 **口径**（页面必须写明）
     · 主力净额 = 东财 f62（超大单+大单净额），单位元，展示时折成亿元。
-    · 产业链净流入 = 篮内成分股主力净额之和；成分股是人工维护的代表股，不是全市场，
-      所以是「观察样本」而非官方行业统计。涨跌/资金为收盘快照，非实时。
+    · 产业链净流入 = 篮内成分股主力净额之和；成分股是每环节精选的代表股
+      （每链 10 只、共 20 只，2026-11-24 从 51 只精简），不是全市场，所以是
+      「观察样本」而非官方行业统计。涨跌/资金为收盘快照，非实时。
+    · 本模块只产**当日**数据；历史日期不再回填（实时接口不提供过去某日的涨跌，
+      价格/净占比无法还原），趋势曲线由已落库快照累积，见 API 层。
     · 涨停龙头来自涨停池当日结果，仅统计篮内个股。
 
 **失败降级**：任何一路抓取失败都记进 data_gaps，页面上明确提示缺哪块，绝不静默填空。
@@ -33,6 +34,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
@@ -40,7 +42,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 
 from app import crud
-from app.utils.anti_crawl import get_random_headers
+from app.utils.anti_crawl import get_random_user_agent
 
 logger = logging.getLogger(__name__)
 
@@ -53,39 +55,30 @@ class ThemeCapitalError(RuntimeError):
 # (secid, 展示名, 细分环节)。secid 前缀：0=深市, 1=沪市。
 # 名称以 ulist.np 返回为准，这里存的是校验过的期望名（接口偶发缺字段时兜底）。
 # 更新篮子时：改完跑一遍 .tmp 里的校验，确保 secid 对得上名字。
+#
+# ⚠ 2026-11-24 再次精简：51 → 26 → **每条链 10 只（共 20 只）**，
+# 每个细分环节至少留 1 只代表股，覆盖面不变。同日不再抓任何个股历史
+# （fflow/daykline 逐只请求曾要 260s，是超时主因）；趋势曲线改由已落库
+# 的每日快照在 API 层累积（见 app/api/theme_capital.py），本模块只产当日数据。
+# 篮子固定，所以跨日快照仍可比；要加回个股时务必同步评估抓取耗时。
 COMPUTE_CHAIN: Tuple[Dict[str, str], ...] = (
     # 光模块 / CPO
     {"secid": "0.300308", "name": "中际旭创", "seg": "光模块/CPO"},
     {"secid": "0.300502", "name": "新易盛", "seg": "光模块/CPO"},
-    {"secid": "0.300394", "name": "天孚通信", "seg": "光模块/CPO"},
-    {"secid": "0.002281", "name": "光迅科技", "seg": "光模块/CPO"},
-    {"secid": "0.300570", "name": "太辰光", "seg": "光模块/CPO"},
     # AI 芯片
     {"secid": "1.688256", "name": "寒武纪", "seg": "AI芯片"},
-    {"secid": "1.688041", "name": "海光信息", "seg": "AI芯片"},
-    {"secid": "1.688008", "name": "澜起科技", "seg": "AI芯片"},
-    {"secid": "0.300474", "name": "景嘉微", "seg": "AI芯片"},
     # 服务器 / 整机
     {"secid": "1.601138", "name": "工业富联", "seg": "服务器/整机"},
-    {"secid": "0.000977", "name": "浪潮信息", "seg": "服务器/整机"},
-    {"secid": "1.603019", "name": "中科曙光", "seg": "服务器/整机"},
-    {"secid": "0.000938", "name": "紫光股份", "seg": "服务器/整机"},
     # PCB / 覆铜板
     {"secid": "0.002463", "name": "沪电股份", "seg": "PCB/覆铜板"},
-    {"secid": "0.300476", "name": "胜宏科技", "seg": "PCB/覆铜板"},
-    {"secid": "1.600183", "name": "生益科技", "seg": "PCB/覆铜板"},
     # 液冷 / 温控
     {"secid": "0.002837", "name": "英维克", "seg": "液冷/温控"},
-    {"secid": "0.301018", "name": "申菱环境", "seg": "液冷/温控"},
     # 数据中心 / IDC
     {"secid": "0.300442", "name": "润泽科技", "seg": "数据中心/IDC"},
-    {"secid": "0.300383", "name": "光环新网", "seg": "数据中心/IDC"},
-    {"secid": "0.300738", "name": "奥飞数据", "seg": "数据中心/IDC"},
     # 铜连接
     {"secid": "0.002130", "name": "沃尔核材", "seg": "铜连接"},
     # 存储
     {"secid": "1.603986", "name": "兆易创新", "seg": "存储"},
-    {"secid": "0.301308", "name": "江波龙", "seg": "存储"},
     # 电源
     {"secid": "0.002851", "name": "麦格米特", "seg": "电源"},
 )
@@ -93,38 +86,23 @@ COMPUTE_CHAIN: Tuple[Dict[str, str], ...] = (
 ROBOT_CHAIN: Tuple[Dict[str, str], ...] = (
     # 执行器 / 总成
     {"secid": "0.002050", "name": "三花智控", "seg": "执行器/总成"},
-    {"secid": "1.601689", "name": "拓普集团", "seg": "执行器/总成"},
     # 减速器
     {"secid": "1.688017", "name": "绿的谐波", "seg": "减速器"},
-    {"secid": "0.002472", "name": "双环传动", "seg": "减速器"},
-    {"secid": "0.002896", "name": "中大力德", "seg": "减速器"},
-    {"secid": "1.603915", "name": "国茂股份", "seg": "减速器"},
     # 电机
     {"secid": "1.603728", "name": "鸣志电器", "seg": "电机"},
-    {"secid": "0.300660", "name": "江苏雷利", "seg": "电机"},
-    {"secid": "1.688160", "name": "步科股份", "seg": "电机"},
-    {"secid": "1.688320", "name": "禾川科技", "seg": "电机"},
-    {"secid": "1.688698", "name": "伟创电气", "seg": "电机"},
     # 丝杠
     {"secid": "0.300580", "name": "贝斯特", "seg": "丝杠"},
-    {"secid": "1.603667", "name": "五洲新春", "seg": "丝杠"},
     {"secid": "1.601100", "name": "恒立液压", "seg": "丝杠"},
     # 传感器
     {"secid": "1.603662", "name": "柯力传感", "seg": "传感器"},
-    {"secid": "1.688322", "name": "奥比中光", "seg": "传感器"},
-    {"secid": "0.300007", "name": "汉威科技", "seg": "传感器"},
     # 灵巧手 / 结构件
     {"secid": "0.003021", "name": "兆威机电", "seg": "灵巧手/结构件"},
-    {"secid": "1.600114", "name": "东睦股份", "seg": "灵巧手/结构件"},
     # 伺服 / 控制
     {"secid": "0.300124", "name": "汇川技术", "seg": "伺服/控制"},
-    {"secid": "1.603416", "name": "信捷电气", "seg": "伺服/控制"},
     # 轻量化材料
     {"secid": "0.002915", "name": "中欣氟材", "seg": "轻量化材料"},
-    {"secid": "0.301076", "name": "新瀚新材", "seg": "轻量化材料"},
     # 本体
     {"secid": "0.002747", "name": "埃斯顿", "seg": "机器人本体"},
-    {"secid": "0.300024", "name": "机器人", "seg": "机器人本体"},
 )
 
 # 链元信息：key -> 定义。顺序即页面展示顺序。
@@ -147,7 +125,6 @@ _NEWS_TAG_RULES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
 
 # ================================================================ HTTP 抓取
 EM_ULIST_URL = "https://push2.eastmoney.com/api/qt/ulist.np/get"
-EM_FFLOW_URL = "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
 EM_ZT_URL = "https://push2ex.eastmoney.com/getTopicZTPool"
 EM_UT = "7eea3edcaed734bea9cbfc24409ed989"
 EM_REFERER = "https://quote.eastmoney.com/"
@@ -156,21 +133,40 @@ _ULIST_BATCH = 12        # 单批 secid 数（URL 太长会被 WAF 直接掐断�
 _REQ_GAP = 0.35          # 请求间隔（秒）
 _TIMEOUT = 10
 _RETRIES = 3
-_HISTORY_DAYS = 60       # 趋势曲线保留的交易日数
 
-_session: Optional[requests.Session] = None
+# 每线程独立 session（连接不复用，配合 _em_headers 的 Connection: close
+# 正好避开云端 keep-alive 断连）；后台线程刷新时也不会和主线程共用连接。
+_thread_local = threading.local()
 
 
 def _http() -> requests.Session:
-    global _session
-    if _session is None:
+    s = getattr(_thread_local, "session", None)
+    if s is None:
         s = requests.Session()
         s.headers.update({
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": "zh-CN,zh;q=0.9",
         })
-        _session = s
-    return _session
+        _thread_local.session = s
+    return s
+
+
+def _em_headers(referer: str) -> Dict[str, str]:
+    """东财专用最小请求头（2026-11-24）。
+
+    原先复用 ``get_random_headers()``：带 ``Accept-Encoding: br``、``Connection:
+    keep-alive`` 和一堆 Sec-Fetch 头，云端沙箱里东财直接断连
+    （``RemoteDisconnected: Remote end closed connection without response``），
+    整篮成分股全军覆没还被写成「ok / 0 条样本」的空快照。实测精简头 +
+    ``Connection: close`` 可正常返回，避免复用被服务端关掉的 keep-alive 连接。
+    """
+    return {
+        "User-Agent": get_random_user_agent(),
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+        "Referer": referer or EM_REFERER,
+        "Connection": "close",
+    }
 
 
 def _fetch_json(url: str, params: Dict[str, Any], what: str, *,
@@ -180,7 +176,7 @@ def _fetch_json(url: str, params: Dict[str, Any], what: str, *,
     for attempt in range(retries):
         try:
             resp = _http().get(url, params=params, timeout=_TIMEOUT,
-                               headers=get_random_headers(referer))
+                               headers=_em_headers(referer))
             if resp.status_code == 200:
                 data = resp.json()
                 if isinstance(data, dict) or (expect_list and isinstance(data, list)):
@@ -273,28 +269,6 @@ def fetch_zt_pool(date_str: str) -> List[Dict[str, Any]]:
     }, what="涨停池")
     body = data.get("data") or {}
     return body.get("pool") or []
-
-
-def fetch_history(secid: str, *, days: int = _HISTORY_DAYS) -> Dict[str, float]:
-    """取单只成分股近 N 日主力净额，返回 {YYYY-MM-DD: 元}。单只失败返回空，不抛。"""
-    try:
-        data = _fetch_json(EM_FFLOW_URL, {
-            "lmt": str(days), "klt": "101", "secid": secid,
-            "fields1": "f1,f2,f3,f7", "fields2": "f51,f52",
-        }, what=f"资金历史 {secid}", retries=2)
-    except ThemeCapitalError as exc:
-        logger.warning("主题资金：%s 历史抓取失败 %s", secid, exc)
-        return {}
-    klines = ((data.get("data") or {}).get("klines")) or []
-    out: Dict[str, float] = {}
-    for line in klines:
-        parts = str(line).split(",")
-        if len(parts) < 2:
-            continue
-        val = _f(parts[1])
-        if val is not None:
-            out[parts[0]] = val
-    return out
 
 
 # ================================================================ 聚合
@@ -441,14 +415,12 @@ def _get(row: Any, key: str) -> Any:
     return getattr(row, key, None)
 
 
-def build_snapshot(db, market_date: Optional[str] = None, *,
-                   with_history: bool = True) -> Dict[str, Any]:
-    """抓取 + 聚合，返回完整 payload（不落库）。
+def build_snapshot(db, market_date: Optional[str] = None) -> Dict[str, Any]:
+    """抓取 + 聚合当日数据，返回完整 payload（不落库）。
 
     Args:
         db: 用于读当日新闻。
         market_date: 目标交易日 YYYY-MM-DD，空取今天。
-        with_history: 是否抓成分股历史（趋势曲线）。首轮结构验证可关掉省时间。
     """
     target = market_date or datetime.now().strftime("%Y-%m-%d")
     compact = target.replace("-", "")
@@ -481,32 +453,18 @@ def build_snapshot(db, market_date: Optional[str] = None, *,
             logger.warning("主题资金：读当日新闻失败 %s", exc)
             gaps.append("当日新闻读取失败")
 
-    # ---- 4. 历史净额（趋势）：按成分股求和，篮子固定所以跨日可比
-    history_series: Dict[str, List[Dict[str, Any]]] = {}
-    if with_history:
-        secid_map: Dict[str, List[str]] = {}
-        for key, _, _, stocks, _ in CHAINS:
-            secid_map[key] = [s["secid"] for s in stocks]
-        all_sec = _all_secids()
-        hist_by_sec: Dict[str, Dict[str, float]] = {}
-        for i, sid in enumerate(all_sec):
-            hist_by_sec[sid] = fetch_history(sid)
-            if (i + 1) % 10 == 0:
-                time.sleep(_REQ_GAP)
-        for key, secids in secid_map.items():
-            daily: Dict[str, float] = {}
-            for sid in secids:
-                for date, val in hist_by_sec.get(sid, {}).items():
-                    daily[date] = daily.get(date, 0.0) + val
-            dates = sorted(daily)[-_HISTORY_DAYS:]
-            history_series[key] = [
-                {"date": d, "net_inflow_yi": round(daily[d] / 1e8, 2)} for d in dates
-            ]
-        if not any(history_series.values()):
-            gaps.append("成分股资金历史全部抓取失败，趋势曲线暂不可用")
-    else:
-        for key, _, _, _, _ in CHAINS:
-            history_series[key] = []
+    # ---- 4. 趋势曲线不在抓取侧产生：本模块只产当日数据，历史由 API 层
+    # 从已落库的每日快照累积（2026-11-24 起彻底移除逐只 fflow/daykline 请求，
+    # 那是原来 260s 超时的主因）。历史日期也不再回填：实时接口不提供过去某日的
+    # 涨跌/价格，宁可失败保留旧数据，也不写假数据。
+
+    # 行情是快照的骨架：一只有效样本都没有就失败，绝不写「ok / 0 条样本」空快照
+    # 覆盖历史（2026-11-23 云端断连后曾悄悄写入一份空快照）。
+    if not any((q or {}).get("net_inflow") is not None for q in quotes.values()):
+        raise ThemeCapitalError(
+            "成分股行情无有效主力净额（接口断连或非交易日），跳过本次快照，保留上次数据："
+            + ("；".join(gaps[-2:]) if gaps else "空响应")
+        )
 
     # ---- 5. 组装双链
     chains: Dict[str, Any] = {}
@@ -519,7 +477,8 @@ def build_snapshot(db, market_date: Optional[str] = None, *,
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "fund_source": "东方财富（主力净额 f62）",
         "chains": chains,
-        "history": history_series,
+        # 趋势由 API 层从已落库快照累积注入；这里留空，避免把当日值重复存一份。
+        "history": {},
         "data_gaps": gaps,
     }
     payload["item_count"] = sum(c["stock_count"] for c in chains.values())
@@ -530,6 +489,12 @@ def refresh_theme_capital(db, market_date: Optional[str] = None) -> Dict[str, An
     """抓取 + 聚合 + 落库，返回结果摘要（供 scheduler / API 打日志）。"""
     payload = build_snapshot(db, market_date)
     real_date = payload["market_date"]
+    if int(payload.get("item_count") or 0) <= 0:
+        # 第二道闸：即使 build_snapshot 的失败判断将来被绕过，也不能落空快照。
+        return {
+            "status": "empty", "market_date": real_date, "item_count": 0,
+            "chains": {}, "gaps": payload.get("data_gaps") or ["无有效样本，未落库"],
+        }
     ok = crud.save_theme_capital_snapshot(
         db, real_date, payload, source="eastmoney:theme_capital",
         item_count=int(payload.get("item_count") or 0),

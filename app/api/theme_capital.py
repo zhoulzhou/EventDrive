@@ -1,13 +1,15 @@
 """主题资金接口：算力 / 人形机器人产业链的每日快照。
 
 页面只发一个 GET 拿整份快照（双链明细 + 趋势），走 view_cache + ETag。
-刷新是重活（40+ 次历史请求，约 30~50s），走后台线程点火后立即返回，
-绝不放在请求里撞反代 60s 超时 —— 与 /api/crawl/daily-refresh 同一套路。
+刷新抓当日行情/涨停池（2026-11-24 起不再抓个股历史，20 只分 2 批，几秒完成），
+仍走后台线程点火后立即返回 —— 与 /api/crawl/daily-refresh 同一套路。
+
+趋势曲线在本层从已落库快照累积（payload.history），抓取侧只产当日数据。
 """
 
 import logging
 import threading
-from typing import Optional
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 
@@ -32,6 +34,30 @@ _refresh_state = {
 }
 
 
+# 趋势曲线的唯一数据源：抓取侧只产当日数据，这里从已落库快照累积。
+_TREND_CHAINS = ("compute", "robot")
+_TREND_LIMIT = 60  # 与页面「近 60 交易日」口径一致
+
+
+def _history_from_snapshots(recent: List[dict]) -> dict:
+    """把「新→旧」的快照列表转成 {chain_key: [{date, net_inflow_yi}, ...]}（旧→新）。
+
+    取每份快照里已算好的链级全链主力净额，不再逐只抓个股历史；篮子固定，
+    所以跨日可比。某日快照缺该链净额时跳过该点，不补零、不造假。
+    """
+    out: dict = {k: [] for k in _TREND_CHAINS}
+    for snap in reversed(recent):
+        chains = (snap.get("payload") or {}).get("chains") or {}
+        for key in _TREND_CHAINS:
+            net = (chains.get(key) or {}).get("net_inflow_yi")
+            if net is None:
+                continue
+            out[key].append({"date": snap.get("market_date"), "net_inflow_yi": net})
+    for key in _TREND_CHAINS:
+        out[key] = out[key][-_TREND_LIMIT:]
+    return out
+
+
 @router.get("/theme-capital/snapshot")
 def get_snapshot(request: Request, response: Response,
                  date: Optional[str] = Query(None, description="交易日 YYYY-MM-DD，空取最新"),
@@ -51,7 +77,9 @@ def get_snapshot(request: Request, response: Response,
         db = SessionLocal()
         try:
             record = crud.get_theme_capital_snapshot(db, date)
-            dates = crud.list_theme_capital_dates(db, limit=40)
+            # 一次读最近快照：既供日期下拉，也供趋势曲线（不再逐只抓个股历史）。
+            recent = crud.list_theme_capital_recent(db, limit=_TREND_LIMIT)
+            dates = [r["market_date"] for r in recent[:40]]
         finally:
             try:
                 db.close()
@@ -64,7 +92,9 @@ def get_snapshot(request: Request, response: Response,
                            "也可以在页面上点「刷新数据」。",
                 "dates": dates,
             }
-        payload = record["payload"]
+        payload = dict(record["payload"])
+        # 趋势由历史快照累积；抓取侧 payload["history"] 恒为空，这里统一注入。
+        payload["history"] = _history_from_snapshots(recent)
         return {
             "status": "ok",
             "date": record["market_date"],
@@ -137,7 +167,7 @@ def refresh_snapshot(date: Optional[str] = Query(None, description="交易日，
     })
     threading.Thread(target=_refresh_worker, args=(date,), daemon=True,
                      name="theme-capital-refresh").start()
-    return {"status": "started", "message": "已在后台刷新，约需 1 分钟",
+    return {"status": "started", "message": "已在后台刷新当日数据，通常几秒完成",
             "started_at": _refresh_state["started_at"]}
 
 

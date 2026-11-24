@@ -316,7 +316,7 @@
             fetchWithAuth("/api/theme-capital/refresh-status").then(function (r) { return r.json(); })
                 .then(function (st) {
                     $("tcRefreshMsg").textContent = st.running
-                        ? "正在后台抓取，约需 1 分钟…"
+                        ? "正在后台抓取当日数据…"
                         : "刷新已结束，正在载入新数据…";
                     if (!st.running) {
                         $("tcRefreshBar").style.display = "none";

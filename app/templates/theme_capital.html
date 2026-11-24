@@ -17,15 +17,16 @@
     </div>
     <p class="form-hint">
         回答一个问题：<strong>算力产业链、人形机器人产业链，今天发生了什么、为什么</strong>。
-        每条链用一张固定的<strong>代表股篮子</strong>（算力 25 只：光模块/CPO、AI 芯片、服务器、PCB、液冷、
-        IDC、存储、铜连接、电源；机器人 25 只：执行器、减速器、电机、丝杠、传感器、灵巧手、
+        每条链用一张固定的<strong>代表股篮子</strong>（算力 10 只：光模块/CPO、AI 芯片、服务器、PCB、液冷、
+        IDC、存储、铜连接、电源；机器人 10 只：执行器、减速器、电机、丝杠、传感器、灵巧手、
         伺服、轻量化材料、本体）逐只统计<strong>主力净额（超大单+大单，东财 f62）</strong>，
         汇总成这条链的资金强弱与细分环节流向。
     </p>
     <p class="form-hint">
         <strong>口径提醒</strong>：成分股是人工维护的观察样本，<strong>不是官方行业统计、也不是全市场</strong>；
-        涨跌与资金均为<strong>收盘快照</strong>，非实时。净流入趋势由篮内个股各自的历史主力净额按日求和，
-        篮子固定所以跨日可比。「涨停龙头」只统计篮内当日进入涨停池的个股。
+        涨跌与资金均为<strong>当日收盘快照</strong>，非实时；不回溯历史日期。
+        净流入趋势由<strong>每日已落库快照的链净额累积</strong>而成（不再逐只抓个股历史），
+        篮子调整前后的绝对值不可直接比较，仅供看趋势。「涨停龙头」只统计篮内当日进入涨停池的个股。
     </p>
 </div>
 
@@ -42,7 +43,7 @@
 <div class="tc-panel">
     <div class="tc-panel-head">
         <h2>产业链资金净流入趋势</h2>
-        <span class="tc-tip" id="tcTrendTip">篮内成分股主力净额按日合计 · 近 60 交易日</span>
+        <span class="tc-tip" id="tcTrendTip">每日快照的链净额合计 · 近 60 交易日（篮子调整前仅供趋势参考）</span>
     </div>
     <div id="tcTrendChart" class="tc-chart"><div class="tc-loading">正在加载趋势…</div></div>
     <div class="tc-legend">

@@ -156,8 +156,9 @@ _daily_refresh_state = {
 # news 的当日结果，所以在 close_session 里排最后一步串行执行（见 scheduler.close_session），
 # 不要把它挪进并发的快域组，否则定调条会读到昨天的成交额与指数。
 #
-# **不含 theme_capital**（2026-11-22 拆出）：主题资金单跑约 40~50s（50 只成分股历史资金流），
-# 排在收盘轮最后时进程常在它跑完前被沙箱回收、连 failed 日志都不留（11-18~20 连续缺数）。
+# **不含 theme_capital**（2026-11-22 拆出）：主题资金原先逐只抓成分股历史资金流
+# （50 只串行约 40~50s；11-24 改为只抓 20 只当日数据、不再抓历史），
+# 排在收盘轮最后时进程曾在它跑完前被沙箱回收、连 failed 日志都不留（11-18~20 连续缺数）。
 # 改由独立云函数 eventdrive-theme-capital 在 22:10 单独点火。
 # 单域补跑入口仍保留在 _DOMAIN_TASKS，?domains=theme_capital 可手动补。
 CLOSE_DOMAINS = ("macro", "lhb", "a_share", "stock_temp", "hotspot")

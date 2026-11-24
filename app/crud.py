@@ -2086,3 +2086,29 @@ def list_theme_capital_dates(db: Session, limit: int = 30) -> List[str]:
     rows = (db.query(models.ThemeCapitalSnapshot.market_date)
             .order_by(models.ThemeCapitalSnapshot.market_date.desc()).limit(limit).all())
     return [r[0] for r in rows]
+
+
+def list_theme_capital_recent(db: Session, limit: int = 40) -> List[dict]:
+    """最近 N 份主题资金快照（新→旧），每项 {market_date, payload}。
+
+    趋势曲线的唯一数据源：抓取侧已不再逐只抓个股历史（2026-11-24），
+    改为从每天落库的快照里取链净额累积。payload 是 TEXT，一次读 40 份足够
+    画 60 交易日窗口，且远低于网关单响应 1000 行上限。
+    """
+    if _USE_CLOUD:
+        rows = _cdb.select(T_THEME_CAPITAL, columns="market_date,payload",
+                           order="market_date.desc", limit=limit,
+                           context="list_theme_capital_recent")
+    else:
+        rows = (db.query(models.ThemeCapitalSnapshot)
+                .order_by(models.ThemeCapitalSnapshot.market_date.desc())
+                .limit(limit).all())
+    out: List[dict] = []
+    for row in rows:
+        raw = _field(row, "payload")
+        try:
+            payload = json.loads(raw or "{}")
+        except (ValueError, TypeError):
+            continue
+        out.append({"market_date": _field(row, "market_date"), "payload": payload})
+    return out
