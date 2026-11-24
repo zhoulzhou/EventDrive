@@ -37,7 +37,6 @@ from app.database import get_db
 from app import crud
 from app.api.login import require_auth
 from app.utils import greed_index as greed_index_mod
-from app.utils import http_cache
 from app.utils import stock_temp as st
 from app.utils import stock_temp_refresh as srf
 from app.utils import view_cache
@@ -209,28 +208,19 @@ def _payload(db: Session, refreshed: int, errors: dict, history_added: int = 0) 
 @router.get("/stock-temp")
 def get_stock_temp(request: Request, response: Response,
                    db: Session = Depends(get_db), auth: bool = Depends(require_auth)):
-    """读取库中已有的三层指标读数、阈值判读与综合市场温度计（**只读**）。
+    """读取库中已有的三层指标读数、阈值判读与综合市场温度计（**只读、每次直读数据库**）。
 
-    数据由 `./start.sh` 启动的定时任务在**北京时间每天 16:00** 抓取写入；需要立刻更新时
-    走 POST /api/stock-temp/refresh（页面「刷新数据」按钮）。
+    数据由 CloudBase 云函数在工作日北京 21:34 点火抓取写入。页面每次打开都直接读
+    库渲染最新快照，不依赖任何进程内产物/ETag —— 沙箱约 6 分钟回收，进程内版本号
+    与浏览器 ETag 会错配导致 304 把旧读数钉死（2026-11-24「必须点刷新才更新」的根因）。
+    POST /api/stock-temp/refresh 仅用于手动立即重抓，不是看到新数据的前提。
     """
-    tag = http_cache.etag("stock_temp")
-    early = http_cache.not_modified(request, tag)
-    if early is not None:
-        return early
-
-    def build():
-        try:
-            crud.seed_stock_temp_history_from_snapshot(db)
-            return _payload(db, 0, {})
-        except Exception as e:
-            logger.error("获取股票指标失败: %s", e, exc_info=True)
-            return {"status": "error", "message": str(e)}
-
-    # 物化快照：命中时只读两行（数据指纹 + 快照），不再每次重算全部分位/摆动
-    result = view_cache.get_or_build("stock_temp", build)
-    http_cache.apply_for(response, tag, result)
-    return result
+    try:
+        crud.seed_stock_temp_history_from_snapshot(db)
+        return _payload(db, 0, {})
+    except Exception as e:
+        logger.error("获取股票指标失败: %s", e, exc_info=True)
+        return {"status": "error", "message": str(e)}
 
 
 @router.post("/stock-temp/refresh")
