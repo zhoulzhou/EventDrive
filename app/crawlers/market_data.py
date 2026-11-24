@@ -19,7 +19,10 @@
 - COMEX 黄金（美元/盎司）
     1. ``gold_sina``     新浪外盘日K（只含交易日，收盘价口径）
 - 比特币（BTC/USD，美元）
-    1. ``btc_sina``      新浪 btc_btcbtcusd 实时报价，日期归一到最近已收盘交易日
+    1. ``btc_sina``      新浪 btc_btcbtcusd 现货报价，日期归一到最近已收盘交易日
+    2. ``btc_binance``   Binance 公共行情 data-api.binance.vision（独立域名，免 Key）
+    3. ``btc_sina_fut``  新浪 hf_BTC 比特币期货（仅前两路都挂时兜底）
+    2026-11-24 加备用：此前只有新浪一路，今早该源失败导致 BTC 整项零样本、停在 11-20。
 
 黄金/比特币与其它指标同页展示，**六个指标统一在一轮、美股收盘后抓取落库**：
 黄金只走日K（新浪实时快照的日期是北京时间，周五盘后价会被标成周六，故不用）；
@@ -112,6 +115,8 @@ SINA_GOLD_KLINE_URL = (
     "GlobalFuturesService.getGlobalFuturesDailyKLine"
 )
 SINA_HQ_URL = "https://hq.sinajs.cn/list={symbols}"
+# Binance 公共行情（免 Key、无需签名；data-api.binance.vision 是官方纯行情域名）
+BTC_BINANCE_URL = "https://data-api.binance.vision/api/v3/ticker/price?symbol=BTCUSDT"
 
 # 单次抓取每个来源最多取多少个交易日（够补一周多的缺口，也不会把历史表灌爆）
 HISTORY_POINTS = 30
@@ -128,6 +133,8 @@ SOURCE_NAMES = {
     "treasury": "美国财政部",
     "gold_sina": "新浪财经(外盘黄金)",
     "btc_sina": "新浪财经(BTC/USD)",
+    "btc_binance": "Binance(BTC/USDT)",
+    "btc_sina_fut": "新浪财经(BTC期货)",
 }
 
 
@@ -551,7 +558,46 @@ async def _f_btc_sina(series: Dict[str, Any], limit: int) -> List[Dict[str, Any]
     p = _point(latest_closed_session(), fields[3].strip())
     if not p:
         raise ValueError(f"比特币快照不可解析: {body[:120]!r}")
-    return [p]
+    return [_sanitize_btc(p, "新浪现货")]
+
+
+def _sanitize_btc(p: Optional[Dict[str, Any]], label: str) -> Dict[str, Any]:
+    """BTC 报价合理性校验：10k~1M 美元之外视为脏数据（如 ETF 的 27 美元）。"""
+    if not p or p["value"] < 10000 or p["value"] > 1_000_000:
+        raise ValueError(f"{label} 报价异常: {p}")
+    return p
+
+
+async def _f_btc_binance(series: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
+    """BTC/USD 备用源：Binance 官方公共行情（独立域名，免 Key）。
+
+    ``data-api.binance.vision`` 只提供行情、不含账户接口；返回
+    ``{"symbol":"BTCUSDT","price":"61270.93"}``。USDT 与 USD 在本页口径下等同。
+    """
+    response = await _get_limited(BTC_BINANCE_URL)
+    data = response.json()
+    if not isinstance(data, dict) or not data.get("price"):
+        raise ValueError(f"Binance BTC 报价为空: {str(data)[:120]}")
+    p = _point(latest_closed_session(), data["price"])
+    return [_sanitize_btc(p, "Binance")]
+
+
+async def _f_btc_sina_futures(series: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
+    """BTC 备用源：新浪 hf_BTC 比特币期货快照（字段 7 = 最新价）。
+
+    与主源同一域名但不同 symbol —— 当 btc_btcbtcusd 单点返回空/字段异常时兜底；
+    期货价与现货略有价差，仅在两路都失败时使用，页面来源标签见 SOURCE_NAMES。
+    """
+    response = await _get_limited(
+        SINA_HQ_URL.format(symbols="hf_BTC"), headers=SINA_HQ_HEADERS
+    )
+    text = response.content.decode("gbk", errors="ignore")
+    body = text.split('"')[1] if '"' in text else ""
+    fields = body.split(",")
+    if len(fields) < 8:
+        raise ValueError(f"比特币期货快照字段不足({len(fields)})：{text[:80]!r}")
+    p = _point(latest_closed_session(), fields[7].strip())
+    return [_sanitize_btc(p, "新浪期货")]
 
 
 FETCHERS: Dict[str, Callable[..., Any]] = {
@@ -566,6 +612,8 @@ FETCHERS: Dict[str, Callable[..., Any]] = {
     "em_bond": _f_em_bond,
     "gold_sina": _f_gold_sina,
     "btc_sina": _f_btc_sina,
+    "btc_binance": _f_btc_binance,
+    "btc_sina_fut": _f_btc_sina_futures,
 }
 
 # 每个指标的数据源降级链（顺序 = 优先级）
@@ -598,7 +646,7 @@ SERIES = [
     {
         "key": "btc", "name": "比特币", "symbol": "BTC", "unit": "$",
         "describe": "Bitcoin / USD", "fred_id": None, "column": None,
-        "sources": ["btc_sina"],
+        "sources": ["btc_sina", "btc_binance", "btc_sina_fut"],
     },
 ]
 
@@ -616,6 +664,8 @@ _ALL_SOURCE_URLS = {
     "gold_sina": SINA_GOLD_KLINE_URL,
     "gold_sina_hq": SINA_HQ_URL.format(symbols="hf_GC"),
     "btc_sina": SINA_HQ_URL.format(symbols="btc_btcbtcusd"),
+    "btc_binance": BTC_BINANCE_URL,
+    "btc_sina_fut": SINA_HQ_URL.format(symbols="hf_BTC"),
 }
 
 

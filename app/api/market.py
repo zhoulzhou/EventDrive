@@ -4,9 +4,8 @@ from typing import Optional
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from app.database import get_db, SessionLocal
+from app.database import get_db
 from app import crud
-from app.crawlers.market_data import refresh_market_data
 from app.market_strategy import compute_drawdown, compute_drawdown_events, compute_level, get_strategy
 from app.utils.index_swing import compute_swing
 from app.api.login import require_auth
@@ -113,6 +112,10 @@ def _to_item(latest: dict) -> dict:
 async def get_market_data(db: Session = Depends(get_db), auth: bool = Depends(require_auth)):
     """返回纳斯达克指数、VIX、美债2年期/10年期、黄金、比特币的当前值。
 
+    纯读库接口：不在此处触发任何抓取。数据由 09:15 定时任务与手动补跑接口
+    （POST /api/market/refresh）负责落库；库空时返回空 items（2026-11-24 移除
+    「首次部署兜底同步抓取」，避免页面加载撞反代 60s 超时）。
+
     列表行着色口径（2026-11-22 用户确认）：当前值相对**区间最高点的回撤**，
     各指标阈值见 DRAWDOWN_LEVELS；VIX 是恐慌指数，回撤语义相反，仍按绝对值
     20/30 分级。旧的 peak_* 字段与纳指100 的 swing 说明保留供排障，但不再
@@ -120,12 +123,7 @@ async def get_market_data(db: Session = Depends(get_db), auth: bool = Depends(re
     """
     try:
         latest = crud.get_latest_market_prices(db)
-        # 首次部署尚未有定时数据时，兜底实时抓取一次并落库
-        if not latest:
-            db.close()
-            await refresh_market_data()
-            db = SessionLocal()
-            latest = crud.get_latest_market_prices(db)
+        # 库空直接返回空列表，不在此处抓取（抓取只由后台定时任务/手动补跑负责）
 
         items = []
         for sym, rows in latest.items():

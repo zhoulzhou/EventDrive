@@ -153,9 +153,11 @@ GET  /api/crawl/daily-status                     # 查进度
 | 美债2年期收益率 | `DGS2` | 美国财政部每日收益率 CSV | 东财 / FRED |
 | 美债10年期收益率 | `DGS10` | 美国财政部每日收益率 CSV | 东财 / FRED |
 | COMEX黄金 | `GOLD` | 新浪外盘日K | — |
-| 比特币 | `BTC` | 新浪 `btc_btcbtcusd` 快照 | — |
+| 比特币 | `BTC` | 新浪 `btc_btcbtcusd` 快照 | Binance `data-api.binance.vision` / 新浪 `hf_BTC` 期货 |
 
 > 这组指标按用户要求**不替换为国内源**。均为境外接口，抓取需服务器能访问外网。
+> BTC 2026-11-24 加两路备用：主源单点失败曾导致整项零样本、停在 11-20；
+> Binance 是独立域名（免 Key 公共行情），新浪期货是同域名不同 symbol 的最后兜底。
 > 黄金/比特币虽是新浪源，但也按美股交易日历落库；`expected` 之后的数据不写，
 > 非收盘窗口不用实时价覆盖已有收盘值。
 
@@ -166,7 +168,7 @@ GET  /api/crawl/daily-status                     # 查进度
 3. 六个指标并发抓取，各自按降级链取数；来源返回的目标日之后的点直接丢弃
 4. 写入 `market_prices` 表（`symbol` + `date` 唯一约束）：只写缺失日期；目标日已在库且不在美东 16:05 收盘窗口内时不覆盖
 5. 落库后调用 `advance()` 推进峰值回撤策略状态
-6. 页面 `/api/market` 从数据库读取；库为空时兜底实时抓取一次
+6. 页面 `/api/market` 纯读库；库空时返回空列表，不触发抓取（2026-11-24 移除兜底抓取）。补数走 `POST /api/market/refresh` 或 `?domains=market`
 
 ### 分级策略
 
@@ -277,7 +279,7 @@ python run_server.py    # 或 ./start.sh / start.bat
 ### 页面指标显示为空
 
 1. 该指标可能未配置策略配置（`data/market_strategy.json`），检查 JSON 格式是否正确
-2. 首次部署若库为空，页面接口会兜底实时抓取一次，检查网络是否可达
+2. 若整页空白，检查 `market_prices` 是否为空；页面不会自动抓取，需手动 `POST /api/market/refresh` 补数，或等 09:15 定时任务
 
 ### 数据重复写入
 
