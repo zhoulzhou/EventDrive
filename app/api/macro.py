@@ -42,6 +42,8 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app import crud
 from app.api.login import require_auth
+from app.utils import http_cache
+from app.utils import view_cache
 from app.utils import macro_indicators as mi
 from app.utils import macro_refresh as mrf
 from app.utils import view_cache
@@ -176,25 +178,35 @@ def _payload(db: Session, refreshed: int, errors: Dict[str, str], history_added:
 @router.get("/macro")
 def get_macro(request: Request, response: Response,
               db: Session = Depends(get_db), auth: bool = Depends(require_auth)):
-    """读取库中已有的指标与组合解读（**只读、每次直读数据库**，不触发抓取）。
+    """读取库中已有的指标与组合解读（**只读**，不触发抓取）。
 
     数据由 CloudBase 云函数在**工作日北京 21:34** 点火抓取写入（日频每轮都抓、
-    月频等各自发布日之后才抓）。页面每次打开都直接读库渲染库里的最新快照，
-    不依赖任何进程内产物/ETag —— 沙箱约 6 分钟回收，进程内版本号与浏览器
-    ETag 会错配导致 304 把旧读数钉死（2026-11-24「必须点刷新才更新」的根因）。
+    月频等各自发布日之后才抓）。页面走物化快照 + ETag：数据指纹取自云库来源表与
+    产物行 built_at，跨进程一致 —— 抓取落库后指纹变化，页面自动感知、无需点刷新；
+    未变化时直接 304，避免每次开页重算（2026-11-25 恢复此策略以省云库资源）。
     POST /api/macro/refresh 仅用于手动立即重抓，不是看到新数据的前提。
 
     响应里的 `thermometer.model_limits` 是**模型缺陷与风控规则**（存单失真 / 季末脉冲 /
     春节错月 / 定位边界四条，定义见 macro_thermometer.MODEL_LIMITS），页面原样渲染；
     指标卡片的 `season_tag` 是上述 ②③ 两条的落地标记（不参与打分，仅提示别把季节性当趋势）。
     """
-    try:
-        crud.seed_macro_fallbacks(db, mi.FALLBACK_DEFAULTS)
-        crud.seed_macro_history_from_snapshot(db)
-        return _payload(db, 0, {})
-    except Exception as e:
-        logger.error("获取市场指标失败: %s", e, exc_info=True)
-        return {"status": "error", "message": str(e)}
+    tag = http_cache.etag("macro")
+    early = http_cache.not_modified(request, tag)
+    if early is not None:
+        return early
+
+    def build():
+        try:
+            crud.seed_macro_fallbacks(db, mi.FALLBACK_DEFAULTS)
+            crud.seed_macro_history_from_snapshot(db)
+            return _payload(db, 0, {})
+        except Exception as e:
+            logger.error("获取市场指标失败: %s", e, exc_info=True)
+            return {"status": "error", "message": str(e)}
+
+    result = view_cache.get_or_build("macro", build)
+    http_cache.apply_for(response, tag, result)
+    return result
 
 
 @router.post("/macro/refresh")

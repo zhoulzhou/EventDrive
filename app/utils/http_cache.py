@@ -8,14 +8,16 @@ max-age，用户在窗口内会继续看到旧读数，还得解释「等一会�
 直接 304，跳过整页重算（builder 的 5~10 次查询）；数据变了才返回 200 全新响应。
 
 - `private`：登录态数据，禁止共享代理缓存。
-- ETag 由 view_key + 产物格式版本 + **纯内存**的产物版本号组成，数据写入时
-  `invalidate_stamp_cache()` 会 bump 版本号，抓取落库后必然变化。生成 ETag
-  不再产生任何云库往返，也不会把旧页面钉死。版本号同时写进产物行的
-  `source_stamp`，冷启动 `warmup()` 会恢复，所以沙箱回收前后 ETag 一致。
-- `etag()` 先调 `view_cache.warmup()`（幂等，冷启动仅一次批量读），保证算
-  tag 之前版本号已恢复；否则回收后首个请求会误判成「数据变了」返 200。
-- 计算产物失败时返回 status=error 且不落内存/云库，`apply_for` 会对错误响应
-  挂 no-store，避免 304 把失败页缓存住。
+- ETag 由 view_key + schema 版本 + **数据指纹/快照构建时间**组成。指纹取自
+  view_cache.peek_stamp()：来源表最新值 + 云库产物行 built_at，都存在数据库里，
+  **跨实例/跨沙箱回收一致**（2026-11-25 恢复此策略，弃用进程内版本号 —— 后者在
+  云函数独立进程写库、沙箱回收后会版本号错配，把旧页面钉死成 304）。
+  抓取落库改了 updated_at → 指纹必然变化 → ETag 变化 → 页面自动拿到新数据，
+  不必点「刷新数据」按钮。
+- 指纹点查多数被 cloud_db 进程内 3600s 读缓存 + view_cache 双层 60s TTL 命中，
+  稳态近乎 0 次云库往返。
+- 计算产物失败时返回 status=error 且不落快照，`apply_for` 对错误响应挂
+  no-store，避免 304 把失败页缓存住。
 
 浏览器 fetch 对条件请求会透明地把 304 还原成缓存的 200 响应，所以前端
 fetchWithAuth 的 `response.ok` 判断不用改。
@@ -31,9 +33,6 @@ CACHE_CONTROL = "private, no-cache, must-revalidate"
 
 
 def etag(view_key: str, extra: str = "") -> str:
-    # 冷启动后先批量恢复产物与 ETag 版本号：不这样做 _VERSIONS 归零，
-    # 浏览器带的旧 ETag 对不上，首个请求必返 200 全量（20~60 KB）。
-    view_cache.warmup()
     raw = "%s|v%s|%s|%s" % (view_key, view_cache.SCHEMA_VERSION, extra,
                              view_cache.peek_stamp(view_key))
     return '"' + hashlib.md5(raw.encode("utf-8")).hexdigest()[:16] + '"'
