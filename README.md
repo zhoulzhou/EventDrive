@@ -210,7 +210,7 @@ cp .env.example .env
 | 读路径 | ① 轻量查询取数据指纹（业务表最新时间戳/日期，1 行）→ ② 主键点查快照（1 行）→ 命中直接返回；这两次查询本身还会命中 3.1 的进程内缓存 |
 | 原来 | 每次请求重算分位/摆动/温度计，约 5~10 次事务、每事务扫数百上千行 |
 | 重建 | 指纹变化、`schema_version` 变化、超过 `MAX_AGE_HOURS=30` 或快照缺失时，调原实时计算并回填 |
-| 覆盖 | `/api/stock-temp`、`/api/macro`、`/api/a-share`（`a_share` 的 view_key 带 `since`） |
+| 覆盖 | `/api/stock-temp`、`/api/macro`、`/api/a-share`（`a_share` 的 view_key 带 `since`）、`/api/hotspot/trend`、`/api/theme-capital/snapshot`、`/api/market`（全球行情）、`/api/finance/stocks`（财务下拉） |
 | 降级 | 表不存在 / 权限 / JSON / 网络异常一律回退原实时计算，页面不会 500；本地 SQLite 模式不启用 |
 | 错误响应 | `status=error` 不落快照，避免把错误页缓存起来 |
 
@@ -237,7 +237,7 @@ cp .env.example .env
 
 ### 3.4 客户端协商缓存（2026-11-15）
 
-三个物化快照页的 GET 响应加 `ETag` + `Cache-Control: private, no-cache, must-revalidate`
+物化快照页的 GET 响应加 `ETag` + `Cache-Control: private, no-cache, must-revalidate`
 （`app/utils/http_cache.py`）：浏览器每次发条件请求，数据没变时服务端直接 **304**，
 跳过整页重算；数据变了才返回 200 全新响应。
 
@@ -259,7 +259,7 @@ cp .env.example .env
 > 浏览器带旧 ETag 被 304 钉死；后者每次开页跑 5~10 次云库查询，**7 天烧掉约 20% 资源**。
 > 现恢复为 3.2 的指纹产物层：ETag 用云库里的「来源表 `updated_at` + 产物 `built_at`」，
 > 跨进程一致、抓取落库后自动变化（无需点刷新），产物常驻、稳态命中进程内读缓存。
-> 当前 5 个页面：`stock_temp` / `macro` / `a_share` / `hotspot_trend` / `theme_capital`，
+> 当前 7 个页面：`stock_temp` / `macro` / `a_share` / `hotspot_trend` / `theme_capital` / `market` / `finance_stocks`，
 > `SCHEMA_VERSION=5`。任何页面都不要改成 GET 直读库。
 
 

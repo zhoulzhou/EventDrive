@@ -277,6 +277,55 @@ def get_news_list(
     return query.offset(skip).limit(limit).all()
 
 
+def existing_news_urls(db: Session, urls: List[str]) -> set:
+    """批量取回已存在的 URL 集合，替代逐条 is_news_exists 点查。
+
+    一轮新闻只有 20~25 条，旧实现对每条先 GET 一次云库再 POST 一次，
+    其中查重往返占了一半。这里一次 `url=in.(...)` 把已存在的 URL 全部取回，
+    由调用方在内存里 diff；查询只取 url 一列，响应极小。
+    """
+    unique = [str(u) for u in (urls or []) if u]
+    if not unique:
+        return set()
+    if _USE_CLOUD:
+        found = set()
+        # URL 可能带逗号/引号，PostgREST 的 in.(...) 用双引号包住每一项；
+        # 分批防止 URL 过长被网关拒绝（实际一轮 20 条远低于上限）。
+        for i in range(0, len(unique), 100):
+            chunk = unique[i:i + 100]
+            quoted = ",".join('"%s"' % u.replace('"', '\\"') for u in chunk)
+            rows = _cdb.select(
+                T_NEWS, columns="url", filters={"url": f"in.({quoted})"},
+                context="news:dedup",
+            )
+            found.update(str(r.get("url")) for r in rows if r.get("url"))
+        return found
+    return {r.url for r in db.query(models.News.url)
+            .filter(models.News.url.in_(unique)).all()}
+
+
+def create_news_batch(db: Session, news_list: List[schemas.NewsCreate]) -> List[models.News]:
+    """批量落库新新闻；字段与 create_news 保持一致（publish_time 截断到秒）。"""
+    if not news_list:
+        return []
+    data = []
+    for news in news_list:
+        item = news.model_dump()
+        pt = item.get("publish_time")
+        if isinstance(pt, datetime):
+            item["publish_time"] = pt.isoformat(sep=" ", timespec="seconds")
+        data.append(item)
+    if _USE_CLOUD:
+        rows = _cdb.upsert(T_NEWS, data, on_conflict="url", context="create_news_batch")
+        return rows or [_cdb.Row(item) for item in data]
+    objs = [models.News(**item) for item in data]
+    db.add_all(objs)
+    db.commit()
+    for obj in objs:
+        db.refresh(obj)
+    return objs
+
+
 def create_news(db: Session, news: schemas.NewsCreate) -> models.News:
     data = news.model_dump()
     if _USE_CLOUD:
@@ -543,16 +592,27 @@ def get_latest_market_prices(db: Session) -> Dict[str, List[models.MarketPrice]]
     return result
 
 
-def get_market_dates_since(db: Session, cutoff: str) -> Dict[str, set]:
+def get_market_dates_since(db: Session, cutoff: str,
+                           symbols: Optional[List[str]] = None) -> Dict[str, set]:
     """返回 cutoff 之后每个 symbol 已落库的日期集合，用于找出「中间空缺的那几天」。
 
     只补尾部缺口是不够的：某天失败、之后又恢复时，缺口会留在中间（例如 10-27），
     只按「比最新日期新」判断永远补不上。
+
+    2026-11-25 优化：调用方其实只关心本轮要抓的 1~6 个 symbol，旧实现却把
+    market_prices 里所有 symbol 的日期都拉回来。加可选 symbols 参数下推
+    `symbol=in.(...)`，把响应从「全表相关行」压到「本轮相关行」；不传时行为不变。
     """
     if _USE_CLOUD:
+        filters: Dict[str, Any] = {"date": f"gte.{cutoff}"}
+        if symbols:
+            unique = [str(s) for s in dict.fromkeys(symbols) if s]
+            if unique:
+                quoted = ",".join('"%s"' % s.replace('"', '\\"') for s in unique)
+                filters["symbol"] = f"in.({quoted})"
         rows = _cdb.select_all(
             T_MARKET_PRICE, columns="symbol,date",
-            filters={"date": f"gte.{cutoff}"}, max_rows=20000,
+            filters=filters, max_rows=20000,
             context="get_market_dates_since",
         )
         out: Dict[str, set] = {}
@@ -563,11 +623,11 @@ def get_market_dates_since(db: Session, cutoff: str) -> Dict[str, set]:
         return out
 
     out = {}
-    for sym, d in (
-        db.query(models.MarketPrice.symbol, models.MarketPrice.date)
-        .filter(models.MarketPrice.date >= cutoff)
-        .all()
-    ):
+    query = db.query(models.MarketPrice.symbol, models.MarketPrice.date)
+    query = query.filter(models.MarketPrice.date >= cutoff)
+    if symbols:
+        query = query.filter(models.MarketPrice.symbol.in_([str(s) for s in symbols if s]))
+    for sym, d in query.all():
         out.setdefault(sym, set()).add(str(d)[:10])
     return out
 
@@ -746,6 +806,9 @@ def upsert_financial_reports(
                 item["stock_name"] = stock_name
             for display_name, column in FINANCIAL_FIELD_COLUMNS.items():
                 item[column] = rec.get(display_name)
+            # 显式写 updated_at：PostgREST merge-duplicates 不会触发
+            # SQLAlchemy 的 onupdate，指纹点查靠这一列发现财务数据变了。
+            item["updated_at"] = datetime.now().isoformat(sep=" ", timespec="seconds")
             payload.append(item)
         _cdb.upsert(T_FINANCIAL, payload, on_conflict="stock_code,report_date",
                     context="upsert_financial_reports")
@@ -792,13 +855,14 @@ def get_financial_reports(
             filters["stock_code"] = f"eq.{stock_code}"
         if stock_name:
             filters["stock_name"] = f"eq.{stock_name}"
-        if start:
+        # 同键的 gte/lte 不能写成两个同名参数；两端都有时用 PostgREST
+        # and=(...) 一次下推，避免先拉回全量再在内存裁上界（2026-11-25）。
+        if start and end:
+            filters["and"] = f"(report_date.gte.{start},report_date.lte.{end})"
+        elif start:
             filters["report_date"] = f"gte.{start}"
-        if end:
-            # 同键的gte 与 lte 无法共存，先gte 过滤再在内存里裁上界
-            rows = _cdb.select_all(T_FINANCIAL, filters=filters, order="report_date.asc",
-                                   max_rows=20000, context="get_financial_reports")
-            return [r for r in rows if str(r["report_date"]) <= str(end)]
+        elif end:
+            filters["report_date"] = f"lte.{end}"
         return _cdb.select_all(T_FINANCIAL, filters=filters or None, order="report_date.asc",
                                max_rows=20000, context="get_financial_reports")
 
@@ -1679,6 +1743,10 @@ def get_lhb_records_for_dates(db: Session, trade_dates: List[str]) -> List[Any]:
 
     按日循环查会变成 N 次网络往返（云库单次 0.25~0.9s），这里只发**一次**
     ``trade_date=in.(…)``；只取三列，避免把整行（含 alerts/reasons 大 JSON）拉回来。
+
+    2026-11-25 优化：调用方只判断「该日机构净买入 > 0」是否连续，所以把
+    ``inst_net=gt.0`` 下推。负数/空值在内存里本来也判为断链，过滤掉不影响
+    inst_streak 语义，但能把 5 日窗口的行数压到很小，通常一次请求即可返回。
     """
     dates = [d for d in trade_dates if d]
     if not dates:
@@ -1686,13 +1754,15 @@ def get_lhb_records_for_dates(db: Session, trade_dates: List[str]) -> List[Any]:
     if _USE_CLOUD:
         return _cdb.select_all(
             T_LHB_RECORD, columns="trade_date,code,inst_net",
-            filters={"trade_date": "in.(" + ",".join(dates) + ")"},
-            order="trade_date.desc", max_rows=8000,
+            filters={"trade_date": "in.(" + ",".join(dates) + ")",
+                     "inst_net": "gt.0"},
+            order="trade_date.desc", max_rows=5000,
             context="get_lhb_records_for_dates")
     return (
         db.query(models.LhbRecord.trade_date, models.LhbRecord.code,
                  models.LhbRecord.inst_net)
-        .filter(models.LhbRecord.trade_date.in_(dates))
+        .filter(models.LhbRecord.trade_date.in_(dates),
+                models.LhbRecord.inst_net > 0)
         .all()
     )
 

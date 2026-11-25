@@ -310,7 +310,8 @@ def refresh_etf_flow(since: Optional[str] = None, force: bool = False,
     today = date.today().isoformat()
     db = SessionLocal()
     try:
-        have = set(crud.get_market_dates_since(db, since).get(SYMBOL, set()))
+        have = set(crud.get_market_dates_since(
+            db, since, symbols=(SYMBOL,)).get(SYMBOL, set()))
 
         # 价格一次取满今年（腾讯 400 根够用），顺带当交易日历 —— 不猜节假日
         prices, price_errors = fetch_prices(since)

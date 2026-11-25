@@ -1,11 +1,12 @@
 import logging
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app import crud
 from app.api.login import require_auth
+from app.utils import http_cache, view_cache
 from app.utils.finance_indicators import compute_indicators
 
 logger = logging.getLogger(__name__)
@@ -46,16 +47,34 @@ def _validate_period(start: Optional[str], end: Optional[str]):
 
 @router.get("/finance/stocks")
 async def list_financial_stocks(
+    request: Request,
+    response: Response,
     db: Session = Depends(get_db),
     auth: bool = Depends(require_auth),
 ):
-    """列出已入库财务数据的所有股票（名称 + 代码），供财务指标页下拉选择。"""
-    try:
-        stocks = crud.list_financial_stocks(db)
-        return {"status": "ok", "stocks": stocks}
-    except Exception as exc:
-        logger.exception("列出财务股票失败")
-        raise HTTPException(status_code=500, detail=f"列出财务股票失败: {exc}")
+    """列出已入库财务数据的所有股票（名称 + 代码），供财务指标页下拉选择。
+
+    2026-11-25 优化：原实现每次开页都把 financial_reports 两列全量分页拉回
+    （最多 20 次往返）只在内存里去重。改为 view_cache 产物 + 指纹 ETag，
+    数据没变直接 304，变了才重建一次。
+    """
+    tag = http_cache.etag("finance_stocks")
+    early = http_cache.not_modified(request, tag)
+    if early is not None:
+        return early
+
+    def build():
+        try:
+            return {"status": "ok", "stocks": crud.list_financial_stocks(db)}
+        except Exception as exc:
+            logger.exception("列出财务股票失败")
+            return {"status": "error", "message": str(exc)}
+
+    result = view_cache.get_or_build("finance_stocks", build)
+    http_cache.apply_for(response, tag, result)
+    if result.get("status") == "error":
+        raise HTTPException(status_code=500, detail=f"列出财务股票失败: {result.get('message')}")
+    return result
 
 
 @router.get("/finance/query")

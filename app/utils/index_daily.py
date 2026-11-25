@@ -213,7 +213,7 @@ def refresh_a_share_index(since: Optional[str] = None,
 
     db = SessionLocal()
     try:
-        have = crud.get_market_dates_since(db, since)   # {symbol: {date,...}}
+        have = crud.get_market_dates_since(db, since, symbols=SYMBOLS)   # {symbol: {date,...}}
         items: List[Dict[str, Any]] = []
         total_added = 0
         source_used: List[str] = []

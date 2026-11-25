@@ -300,8 +300,13 @@ def rebuild_state(db: Session, symbol: str) -> Dict[str, Any]:
     31224.69），峰值会被低估，页面的回撤幅度也随之偏小 —— 曲线上的最高点和卡片上的
     峰值对不上。这里整条重放一遍，结果与「当初一天没漏」完全一致。
 
-    实现上先删掉状态，再用 advance() 从第一行开始逐条推进：这样策略里配置的
-    fixed_peak 播种、新高上移、回撤重置都会按原有语义重新走一遍。
+    实现上在内存里从第一行推进到最后一行，保留 fixed_peak 播种、新高上移、
+    回撤重置的原有语义，最后**一次 upsert** 落库。
+
+    2026-11-25 优化：旧实现先删状态，再对约 200 条历史逐条调 advance()，
+    每条都是「1 次读 + 1 次写」云库往返，且每次写都会清缓存；手动
+    `?rebuild_peak=true` 还要对 6 个 symbol 各跑一遍。改为纯内存推演后
+    只剩「1 次删 + 1 次写」，结果与逐条 advance 完全一致。
 
     Returns:
         {"rebuilt": bool, "rows": n, "peak_value": x, "peak_date": d}
@@ -315,16 +320,46 @@ def rebuild_state(db: Session, symbol: str) -> Dict[str, Any]:
         return {"rebuilt": False, "rows": 0}
 
     crud.delete_market_strategy_state(db, symbol)
-    for r in sorted(rows, key=lambda x: str(x.date)):
-        advance(db, symbol, r.value, str(r.date)[:10])
 
-    state = crud.get_market_strategy_state(db, symbol)
+    red_pct = strategy["red_pct"] / 100.0
+    fixed = _fixed_peak(strategy)
+    peak = None
+    peak_date = None
+    drawdown_date = None
+
+    for r in sorted(rows, key=lambda x: str(x.date)):
+        value = float(r.value)
+        date = str(r.date)[:10]
+
+        # 固定峰值播种：与 advance() 一致，每次推进前检查配置是否仍比当前峰值新
+        if fixed is not None:
+            fixed_peak, fixed_date = fixed
+            stale = (
+                peak is None
+                or (fixed_date and peak_date < fixed_date)
+                or (fixed_date and peak_date == fixed_date and peak != fixed_peak)
+            )
+            if stale:
+                peak = fixed_peak
+                peak_date = fixed_date or (peak_date or date)
+                drawdown_date = None
+
+        if peak is None:
+            peak, peak_date = value, date
+            continue
+
+        if value > peak:                       # 新高上移
+            peak, peak_date, drawdown_date = value, date, None
+        elif value <= peak * (1 - red_pct):    # 回撤达阈值，重置
+            peak, peak_date, drawdown_date = value, date, date
+
+    crud.save_market_strategy_state(db, symbol, peak, peak_date, drawdown_date)
     logger.info(
-        f"[{symbol}] 峰值状态已按 {len(rows)} 条历史重算: 峰值={state.peak_value} ({state.peak_date})"
+        f"[{symbol}] 峰值状态已按 {len(rows)} 条历史重算: 峰值={peak} ({peak_date})"
     )
     return {
         "rebuilt": True,
         "rows": len(rows),
-        "peak_value": float(state.peak_value) if state else None,
-        "peak_date": state.peak_date if state else None,
+        "peak_value": float(peak) if peak is not None else None,
+        "peak_date": peak_date,
     }

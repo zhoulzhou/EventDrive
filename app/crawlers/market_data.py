@@ -791,7 +791,8 @@ def save_market_prices(items: List[Dict[str, Any]], expected: Optional[str] = No
         expected = expected or latest_closed_session()
         post_close = in_post_close_window(expected)
         cutoff = (datetime.now(US_EASTERN).date() - timedelta(days=60)).isoformat()
-        existing = crud.get_market_dates_since(db, cutoff)
+        existing = crud.get_market_dates_since(
+            db, cutoff, symbols=[item["symbol"] for item in items])
         for item in items:
             have = existing.get(item["symbol"]) or set()
             raw_points = item.get("points") or []

@@ -105,12 +105,25 @@ async def crawl_single_source(crawler_class) -> Tuple[int, List[Dict[str, Any]]]
         news_items = await crawler.crawl()
         log_crawl(f"[{source_name}] 获取到 {len(news_items)} 条新闻，准备保存...")
 
+        # 2026-11-25 优化：旧实现对每条新闻做「一次查重点查 + 一次单行写」，
+        # 20~25 条就是 40~50 次云库往返。改为一次 in.(...) 批量取回已存在 URL，
+        # 内存 diff 后新新闻一次批量 upsert；同批内重复 URL 也一并跳过，
+        # 与逐条落库再查重的语义一致。
+        existing = await _db_execute(
+            crud.existing_news_urls, db, [it.url for it in news_items])
+        seen = set(existing)
+        pending = []
         for idx, news_item in enumerate(news_items):
             log_crawl(f"[{source_name}] 处理第 {idx+1}/{len(news_items)} 条: {news_item.title[:30]}...")
-            exists = await _db_execute(crud.is_news_exists, db, news_item.url)
-            if not exists:
-                news_create = await process_news_item(news_item)
-                await _db_execute(crud.create_news, db, news_create)
+            if news_item.url in seen:
+                log_crawl(f"[{source_name}] 已存在，跳过")
+                continue
+            seen.add(news_item.url)
+            pending.append((news_item, await process_news_item(news_item)))
+
+        if pending:
+            await _db_execute(crud.create_news_batch, db, [item for _, item in pending])
+            for news_item, _ in pending:
                 saved_count += 1
                 saved_news.append({
                     "title": news_item.title,
@@ -122,8 +135,6 @@ async def crawl_single_source(crawler_class) -> Tuple[int, List[Dict[str, Any]]]
                     "news_type": getattr(news_item, 'news_type', None)
                 })
                 log_crawl(f"[{source_name}] 保存成功 (累计: {saved_count})")
-            else:
-                log_crawl(f"[{source_name}] 已存在，跳过")
 
         log_crawl(f"{source_name} 抓取完成: 保存 {saved_count} 条")
         return saved_count, saved_news

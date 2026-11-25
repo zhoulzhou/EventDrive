@@ -1,13 +1,14 @@
 import logging
 from datetime import datetime
 from typing import Optional
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app import crud
 from app.market_strategy import compute_drawdown, compute_drawdown_events, compute_level, get_strategy
 from app.utils.index_swing import compute_swing
+from app.utils import http_cache, view_cache
 from app.api.login import require_auth
 
 logger = logging.getLogger(__name__)
@@ -109,110 +110,129 @@ def _to_item(latest: dict) -> dict:
 
 
 @router.get("/market")
-async def get_market_data(db: Session = Depends(get_db), auth: bool = Depends(require_auth)):
+async def get_market_data(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+    auth: bool = Depends(require_auth),
+):
     """返回纳斯达克指数、VIX、美债2年期/10年期、黄金、比特币的当前值。
 
     纯读库接口：不在此处触发任何抓取。数据由 09:15 定时任务与手动补跑接口
     （POST /api/market/refresh）负责落库；库空时返回空 items（2026-11-24 移除
     「首次部署兜底同步抓取」，避免页面加载撞反代 60s 超时）。
 
+    2026-11-25 起与其他展示页一样走 view_cache 产物 + 指纹 ETag：原本每次开页
+    都把 market_prices 全表分页读两遍（latest + histories，约 4~8 次云库往返），
+    现在数据没变直接 304，变了才重建一次产物。
+
     列表行着色口径（2026-11-22 用户确认）：当前值相对**区间最高点的回撤**，
     各指标阈值见 DRAWDOWN_LEVELS；VIX 是恐慌指数，回撤语义相反，仍按绝对值
     20/30 分级。旧的 peak_* 字段与纳指100 的 swing 说明保留供排障，但不再
     决定行色；曲线上的每档回撤事件仍走 /market/history。
     """
-    try:
-        latest = crud.get_latest_market_prices(db)
-        # 库空直接返回空列表，不在此处抓取（抓取只由后台定时任务/手动补跑负责）
+    tag = http_cache.etag("market")
+    early = http_cache.not_modified(request, tag)
+    if early is not None:
+        return early
 
-        items = []
-        for sym, rows in latest.items():
-            items.append(_to_item({"current": rows[0], "previous": rows[1] if len(rows) > 1 else None}))
+    def build():
+        try:
+          latest = crud.get_latest_market_prices(db)
+          # 库空直接返回空列表，不在此处抓取（抓取只由后台定时任务/手动补跑负责）
 
-        # 仅展示 DISPLAY_ORDER 中的指标（过滤历史残留 symbol），并按固定顺序排序
-        order = {sym: i for i, sym in enumerate(DISPLAY_ORDER)}
-        items = [it for it in items if it["symbol"] in order]
-        items.sort(key=lambda it: order[it["symbol"]])
+          items = []
+          for sym, rows in latest.items():
+              items.append(_to_item({"current": rows[0], "previous": rows[1] if len(rows) > 1 else None}))
 
-        # 历史一次性批量取（云库下逐个取是 N 次往返，每次 0.25~0.9s）：
-        # 既用于区间高点回撤分级，也用于纳指100 的区间摆动说明。
-        hist_map = crud.get_market_history_multi(db, [it["symbol"] for it in items])
-        # 旧的运行峰值状态仍批量取，peak_* 字段保留供排障，但不再决定行色。
-        strategy_states = crud.get_market_strategy_states(
-            db, [it["symbol"] for it in items if it["symbol"] != "VIXCLS"]
-        )
+          # 仅展示 DISPLAY_ORDER 中的指标（过滤历史残留 symbol），并按固定顺序排序
+          order = {sym: i for i, sym in enumerate(DISPLAY_ORDER)}
+          items = [it for it in items if it["symbol"] in order]
+          items.sort(key=lambda it: order[it["symbol"]])
 
-        # 纳指100 的区间摆动说明保留（双向、不重置），供列表里看相对高/低点偏离；
-        # 但行色统一改由「距区间高点回撤」决定——否则上涨偏离也会被染成红色。
-        nasdaq_swing = None
-        nd_strategy = get_strategy("NASDAQ100")
-        if nd_strategy and nd_strategy.get("red_pct") is not None:
-            red_pct = float(nd_strategy["red_pct"])
-            green_pct = float(nd_strategy.get("green_pct", red_pct / 2))
-            pts = [{"date": d, "value": v} for d, v in _valid_points(hist_map.get("NASDAQ100"))]
-            if pts and red_pct > 0:
-                full = compute_swing(
-                    pts, red_pct,
-                    warn_ratio=green_pct / red_pct,
-                    ref_labels=("区间最高", "区间最低"),
-                )
-                nasdaq_swing = {
-                    "threshold_pct": full["threshold_pct"],
-                    "current": full["current"],
-                    "high": full["high"],
-                    "low": full["low"],
-                }
+          # 历史一次性批量取（云库下逐个取是 N 次往返，每次 0.25~0.9s）：
+          # 既用于区间高点回撤分级，也用于纳指100 的区间摆动说明。
+          hist_map = crud.get_market_history_multi(db, [it["symbol"] for it in items])
+          # 旧的运行峰值状态仍批量取，peak_* 字段保留供排障，但不再决定行色。
+          strategy_states = crud.get_market_strategy_states(
+              db, [it["symbol"] for it in items if it["symbol"] != "VIXCLS"]
+          )
 
-        for it in items:
-            if it["value"] is None:
-                it["drawdown_level"] = "normal"
-                continue
-            # 旧的运行峰值信息（peak_*）保留供排障，但不决定行色
-            if it["symbol"] != "VIXCLS":
-                state = strategy_states.get(it["symbol"])
-                it.update(compute_drawdown(it["symbol"], it["value"], state,
-                                           current_date=it["date"]))
+          # 纳指100 的区间摆动说明保留（双向、不重置），供列表里看相对高/低点偏离；
+          # 但行色统一改由「距区间高点回撤」决定——否则上涨偏离也会被染成红色。
+          nasdaq_swing = None
+          nd_strategy = get_strategy("NASDAQ100")
+          if nd_strategy and nd_strategy.get("red_pct") is not None:
+              red_pct = float(nd_strategy["red_pct"])
+              green_pct = float(nd_strategy.get("green_pct", red_pct / 2))
+              pts = [{"date": d, "value": v} for d, v in _valid_points(hist_map.get("NASDAQ100"))]
+              if pts and red_pct > 0:
+                  full = compute_swing(
+                      pts, red_pct,
+                      warn_ratio=green_pct / red_pct,
+                      ref_labels=("区间最高", "区间最低"),
+                  )
+                  nasdaq_swing = {
+                      "threshold_pct": full["threshold_pct"],
+                      "current": full["current"],
+                      "high": full["high"],
+                      "low": full["low"],
+                  }
 
-            if it["symbol"] == "VIXCLS":
-                strategy = get_strategy(it["symbol"])
-                thresholds = strategy.get("thresholds", [20, 30]) if strategy else [20, 30]
-                it["level_thresholds"] = thresholds
-                it.update(compute_level(it["value"], thresholds))
-                continue
+          for it in items:
+              if it["value"] is None:
+                  it["drawdown_level"] = "normal"
+                  continue
+              # 旧的运行峰值信息（peak_*）保留供排障，但不决定行色
+              if it["symbol"] != "VIXCLS":
+                  state = strategy_states.get(it["symbol"])
+                  it.update(compute_drawdown(it["symbol"], it["value"], state,
+                                             current_date=it["date"]))
 
-            if it["symbol"] == "NASDAQ100" and nasdaq_swing:
-                it["swing"] = nasdaq_swing
+              if it["symbol"] == "VIXCLS":
+                  strategy = get_strategy(it["symbol"])
+                  thresholds = strategy.get("thresholds", [20, 30]) if strategy else [20, 30]
+                  it["level_thresholds"] = thresholds
+                  it.update(compute_level(it["value"], thresholds))
+                  continue
 
-            if it["symbol"] in DRAWDOWN_LEVELS:
-                warn, red = DRAWDOWN_LEVELS[it["symbol"]]
-                dd_info = _drawdown_from_peak(it["value"], hist_map.get(it["symbol"]))
-                it.update(dd_info)
-                it["drawdown_thresholds"] = [warn, red]
-                dd = dd_info["drawdown_pct"]
-                if dd is None:          # 历史点不足（如 BTC 首日）：不下结论，保持常态
-                    it["drawdown_level"] = "normal"
-                elif dd >= red:
-                    it["drawdown_level"] = "danger"
-                elif dd >= warn:
-                    it["drawdown_level"] = "warn"
-                else:
-                    it["drawdown_level"] = "ok"
+              if it["symbol"] == "NASDAQ100" and nasdaq_swing:
+                  it["swing"] = nasdaq_swing
 
-        # 曲线历史随主响应一次性返回，前端不再对 6 个 symbol 各发一次
-        # /api/market/history —— 数据本来就在 hist_map 里，过去是重复读同一张表
-        # 6 次（每次 select_all 分页往返）。保留 /market/history 供其它调用方。
-        histories = _build_histories(hist_map)
+              if it["symbol"] in DRAWDOWN_LEVELS:
+                  warn, red = DRAWDOWN_LEVELS[it["symbol"]]
+                  dd_info = _drawdown_from_peak(it["value"], hist_map.get(it["symbol"]))
+                  it.update(dd_info)
+                  it["drawdown_thresholds"] = [warn, red]
+                  dd = dd_info["drawdown_pct"]
+                  if dd is None:          # 历史点不足（如 BTC 首日）：不下结论，保持常态
+                      it["drawdown_level"] = "normal"
+                  elif dd >= red:
+                      it["drawdown_level"] = "danger"
+                  elif dd >= warn:
+                      it["drawdown_level"] = "warn"
+                  else:
+                      it["drawdown_level"] = "ok"
 
-        return {
-            "status": "ok",
-            "items": items,
-            "histories": histories,
-            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "source": "Nasdaq / CBOE / 美国财政部 / COMEX黄金 / 比特币（腾讯·东财·新浪·FRED 兜底）",
-        }
-    except Exception as e:
-        logger.error(f"获取市场数据失败: {e}", exc_info=True)
-        return {"status": "error", "message": str(e)}
+          # 曲线历史随主响应一次性返回，前端不再对 6 个 symbol 各发一次
+          # /api/market/history —— 数据本来就在 hist_map 里，过去是重复读同一张表
+          # 6 次（每次 select_all 分页往返）。保留 /market/history 供其它调用方。
+          histories = _build_histories(hist_map)
+
+          return {
+              "status": "ok",
+              "items": items,
+              "histories": histories,
+              "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+              "source": "Nasdaq / CBOE / 美国财政部 / COMEX黄金 / 比特币（腾讯·东财·新浪·FRED 兜底）",
+          }
+        except Exception as e:
+          logger.error(f"获取市场数据失败: {e}", exc_info=True)
+          return {"status": "error", "message": str(e)}
+
+    result = view_cache.get_or_build("market", build)
+    http_cache.apply_for(response, tag, result)
+    return result
 
 
 @router.get("/market/sources")
