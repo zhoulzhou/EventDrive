@@ -15,7 +15,8 @@
       每天落一张快照，API 层从已落库快照的链净额累积出曲线。篮子固定，跨日可比。
 
 **请求清单**（都在后台线程跑，不占反代 60s；2026-11-24 起只有外部 2 路）
-    1. ulist.np/get × ceil(成分股/每批)  —— 当日现价/涨跌/主力净额（20 只分 2 批）
+    1. ulist.np/get × ceil(成分股/每批)  —— 当日现价/涨跌/主力净额（20 只分 2 批）；
+       主源 push2 失败/空响应时自动切 push2delay 备用域名（2026-11-26）
     2. push2ex getTopicZTPool × 1      —— 涨停池，按成分股代码筛出这两条链的涨停龙头
     3. 库内 news（当日）                —— 相关新闻时间轴
 
@@ -124,7 +125,13 @@ _NEWS_TAG_RULES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
 )
 
 # ================================================================ HTTP 抓取
+# 成分股行情：主源 + 备用域名（2026-11-26）。
+# 11-24、11-25 连续两晚 22:10 云端抓主源都被 RemoteDisconnected 掐断
+# （白天手动/本机直连正常，属晚间云端出口到 push2 的时段性问题），
+# 而同一份 ulist.np 接口在 push2delay 域名上返回同样数据。收盘后延时行情
+# 已是当日终值，口径一致；盘中可能延迟，所以备用源只做主源失败时的兜底。
 EM_ULIST_URL = "https://push2.eastmoney.com/api/qt/ulist.np/get"
+EM_ULIST_FALLBACK_URL = "https://push2delay.eastmoney.com/api/qt/ulist.np/get"
 EM_ZT_URL = "https://push2ex.eastmoney.com/getTopicZTPool"
 EM_UT = "7eea3edcaed734bea9cbfc24409ed989"
 EM_REFERER = "https://quote.eastmoney.com/"
@@ -232,29 +239,35 @@ def fetch_quotes() -> Dict[str, Dict[str, Any]]:
     errors: List[str] = []
     for i in range(0, len(secids), _ULIST_BATCH):
         batch = secids[i:i + _ULIST_BATCH]
-        try:
-            data = _fetch_json(EM_ULIST_URL, {
-                "fltt": "2", "invt": "2",
-                "fields": "f2,f3,f12,f14,f62,f184",
-                "secids": ",".join(batch),
-            }, what="成分股行情")
-            diff = ((data.get("data") or {}).get("diff")) or []
-            for row in diff:
-                code = str(row.get("f12") or "")
-                # f12 只有 6 位代码，回查属于哪个 secid
-                sid = next((s for s in batch if s.endswith("." + code)), None)
-                if not sid:
-                    continue
-                out[sid] = {
-                    "code": code,
-                    "name": row.get("f14") or "",
-                    "price": _f(row.get("f2")),
-                    "change_pct": _f(row.get("f3")),
-                    "net_inflow": _f(row.get("f62")),
-                    "net_ratio": _f(row.get("f184")),
-                }
-        except ThemeCapitalError as exc:
-            errors.append(str(exc))
+        params = {
+            "fltt": "2", "invt": "2",
+            "fields": "f2,f3,f12,f14,f62,f184",
+            "secids": ",".join(batch),
+        }
+        # 主源失败或返回空 diff 时切备用域名；两路都失败才记这批为缺口。
+        batch_out: Dict[str, Dict[str, Any]] = {}
+        for url in (EM_ULIST_URL, EM_ULIST_FALLBACK_URL):
+            try:
+                data = _fetch_json(url, params, what="成分股行情")
+                for row in ((data.get("data") or {}).get("diff")) or []:
+                    code = str(row.get("f12") or "")
+                    # f12 只有 6 位代码，回查属于哪个 secid
+                    sid = next((s for s in batch if s.endswith("." + code)), None)
+                    if not sid:
+                        continue
+                    batch_out[sid] = {
+                        "code": code,
+                        "name": row.get("f14") or "",
+                        "price": _f(row.get("f2")),
+                        "change_pct": _f(row.get("f3")),
+                        "net_inflow": _f(row.get("f62")),
+                        "net_ratio": _f(row.get("f184")),
+                    }
+                if batch_out:
+                    break
+            except ThemeCapitalError as exc:
+                errors.append(str(exc))
+        out.update(batch_out)
         time.sleep(_REQ_GAP)
     if not out:
         raise ThemeCapitalError("成分股行情全部抓取失败：" + (errors[-1] if errors else "空响应"))
