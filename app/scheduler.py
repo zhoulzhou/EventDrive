@@ -534,66 +534,6 @@ async def refresh_hotspot_llm(session: str = "manual", force: bool = False) -> d
     return result
 
 
-# ================================================================ 主题资金
-def _refresh_theme_capital_sync() -> dict:
-    """在线程里跑：自己开 session（云库模式下 SessionLocal 只是壳）。"""
-    from app.utils import theme_capital as tc_mod
-    db = SessionLocal()
-    try:
-        return tc_mod.refresh_theme_capital(db)
-    finally:
-        try:
-            db.close()
-        except Exception:  # noqa: BLE001
-            pass
-
-
-async def refresh_theme_capital(session: str = "manual"):
-    """生成主题资金快照（算力 / 人形机器人两条链），落 theme_capital_snapshots。
-
-    只抓 20 只代表股当日行情 + 涨停池（2026-11-24 起不再抓逐股历史，
-    原先 51 只串行 260s 超时），单独成域、失败记 failed 不影响其它域。
-    """
-    if not check_task_allowed("theme_capital"):
-        log_crawl("主题资金：已达今日配额或正在运行，跳过")
-        _write_crawl_log(task="theme_capital", session=session, source="theme_capital",
-                         item_count=0, status="skipped", error_message="已达配额或正在运行")
-        return
-
-    log_crawl("=" * 50)
-    log_crawl(f"开始生成主题资金快照... (轮次: {session})")
-    log_crawl("=" * 50)
-    mark_task_started("theme_capital")
-    t0 = datetime.now()
-    try:
-        summary = await asyncio.to_thread(_refresh_theme_capital_sync)
-        saved = summary.get("status") == "ok"
-        chains = summary.get("chains") or {}
-        log_crawl(
-            "主题资金生成完成: %s，样本 %s 只，主力净额 算力 %s 亿 / 机器人 %s 亿，落库=%s"
-            % (summary.get("market_date"), summary.get("item_count"),
-               (chains.get("compute") or {}).get("net_inflow_yi"),
-               (chains.get("robot") or {}).get("net_inflow_yi"), saved)
-        )
-        for gap in summary.get("gaps") or []:
-            log_crawl(f"  ! {gap}")
-        _write_crawl_log(
-            task="theme_capital", session=session, source="eastmoney:theme_capital",
-            item_count=int(summary.get("item_count") or 0),
-            status="ok" if saved else "empty",
-            duration=int((datetime.now() - t0).total_seconds()),
-        )
-    except Exception as e:  # noqa: BLE001
-        logger.error("主题资金生成出错: %s", e, exc_info=True)
-        log_crawl(f"主题资金生成出错: {str(e)}")
-        _write_crawl_log(task="theme_capital", session=session, source="theme_capital",
-                         item_count=0, status="failed", error_message=str(e)[:500],
-                         duration=int((datetime.now() - t0).total_seconds()))
-    finally:
-        mark_task_finished("theme_capital")
-    log_crawl("=" * 50)
-
-
 async def full_crawl(session: str = "manual"):
     """抓取新闻。
 
@@ -684,13 +624,9 @@ async def close_session():
     **不含财务指标**：财务是按股票代码逐只查询的（无法全市场抓取），
     耗时且低频，改为在财务页面手动抓取（POST /api/finance/fetch）。
 
-    **含主题资金**（2026-11-27 并回）：11-22 曾因逐只抓历史 40~50s 拆到独立云函数
-    22:10 单跑；11-24 起只抓 20 只当日行情、几秒完成。但 22:10 时段云端出口到东财
-    push2 连续三晚断连（同晚 21:34 其它东财域全成功），故并回收盘轮快域并发组。
-    它不读其它域结果，无依赖；失败记 failed 不影响其它域。
     """
     log_crawl("#" * 50)
-    log_crawl("### 收盘轮次 21:34：宏观 / 龙虎榜 / A股指数 / 主题资金 / 股市热度（不含新闻/行情） ###")
+    log_crawl("### 收盘轮次 21:34：宏观 / 龙虎榜 / A股指数 / 股市热度（不含新闻/行情） ###")
     log_crawl("#" * 50)
     t0 = datetime.now()
 
@@ -701,12 +637,11 @@ async def close_session():
         refresh_macro_indicators(session=SESSION_CLOSE),
         refresh_lhb(session=SESSION_CLOSE),
         refresh_a_share_index(session=SESSION_CLOSE),
-        refresh_theme_capital(session=SESSION_CLOSE),
         return_exceptions=True,
     )
     for key, name, r in zip(
-        ["macro", "lhb", "a_share", "theme_capital"],
-        ["宏观指标", "龙虎榜", "A股指数行情", "主题资金"],
+        ["macro", "lhb", "a_share"],
+        ["宏观指标", "龙虎榜", "A股指数行情"],
         fast_results,
     ):
         if isinstance(r, Exception):

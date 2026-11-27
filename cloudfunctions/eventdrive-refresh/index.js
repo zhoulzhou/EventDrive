@@ -69,15 +69,12 @@ function urlFor(path) {
 // （`?domains=news,market`）。21:34 北京 = 09:34 美东，美股当日刚开盘，
 // 抓到的是**上一交易日**收盘 —— 与早上 9:15 拿到的完全同一份数据，
 // 晚上再抓一遍纯属重复。行情域改由上午那轮负责，失败时手动补。
-const FAST = ['macro', 'lhb', 'a_share', 'theme_capital'];
+const FAST = ['macro', 'lhb', 'a_share'];
 // **hotspot 放 SLOW**（2026-11-02 新增）：今日热点日报要读 stock_temp 的当日成交额 /
 // 宽度 / 温度，以及 a_share 的指数收盘、news 的当日新闻 —— 它在 close_session 里
 // 排在 stock_temp **之后**串行执行。放进 FAST 会让云函数以为它和宏观并发跑完了，
 // 实际要等 stock_temp（260s）结束才开始，最后误判「缺失」并重复补跑。
-// **theme_capital 已并回 FAST**（2026-11-27）：11-22 曾因逐只抓历史 40~50s 拆到独立
-// 云函数 22:10 单跑；11-24 起只抓 20 只当日行情（几秒完成），但 22:10 时段云端出口
-// 到东财 push2 连续三晚断连（同晚 21:34 其它东财域全成功），故并回本轮快域并发组。
-// 它不读其它域结果，几秒落库，放进 FAST 由本函数一并等待。
+// theme_capital 已于 2026-11-27 下线（页面与抓取链路一并删除，不再等待）。
 const SLOW = ['stock_temp', 'hotspot'];
 const NEED = [...FAST, ...SLOW];
 
@@ -117,7 +114,7 @@ function bjtClock(ms) {
  * 缺失并重复补跑。过滤后 60 行全是业务日志，足以覆盖多天，判定不会漏。
  *
  * 2026-11-27：只认 session=close。手动补数（session=manual）的 ok 行会让本函数
- * 误判该域「本轮已落库」——11-26 主题资金就被 18:38 的 manual ok 骗过。
+ * 误判该域「本轮已落库」——11-26 就曾因此把失败轮当成成功。
  * 本函数是收盘轮的点火器，只该等 close 会话的本轮结果。
  */
 async function loggedToday() {

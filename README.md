@@ -210,7 +210,7 @@ cp .env.example .env
 | 读路径 | ① 轻量查询取数据指纹（业务表最新时间戳/日期，1 行）→ ② 主键点查快照（1 行）→ 命中直接返回；这两次查询本身还会命中 3.1 的进程内缓存 |
 | 原来 | 每次请求重算分位/摆动/温度计，约 5~10 次事务、每事务扫数百上千行 |
 | 重建 | 指纹变化、`schema_version` 变化、超过 `MAX_AGE_HOURS=30` 或快照缺失时，调原实时计算并回填 |
-| 覆盖 | `/api/stock-temp`、`/api/macro`、`/api/a-share`（`a_share` 的 view_key 带 `since`）、`/api/hotspot/trend`、`/api/theme-capital/snapshot`、`/api/market`（全球行情）、`/api/finance/stocks`（财务下拉） |
+| 覆盖 | `/api/stock-temp`、`/api/macro`、`/api/a-share`（`a_share` 的 view_key 带 `since`）、`/api/hotspot/trend`、`/api/market`（全球行情）、`/api/finance/stocks`（财务下拉） |
 | 降级 | 表不存在 / 权限 / JSON / 网络异常一律回退原实时计算，页面不会 500；本地 SQLite 模式不启用 |
 | 错误响应 | `status=error` 不落快照，避免把错误页缓存起来 |
 
@@ -259,8 +259,9 @@ cp .env.example .env
 > 浏览器带旧 ETag 被 304 钉死；后者每次开页跑 5~10 次云库查询，**7 天烧掉约 20% 资源**。
 > 现恢复为 3.2 的指纹产物层：ETag 用云库里的「来源表 `updated_at` + 产物 `built_at`」，
 > 跨进程一致、抓取落库后自动变化（无需点刷新），产物常驻、稳态命中进程内读缓存。
-> 当前 7 个页面：`stock_temp` / `macro` / `a_share` / `hotspot_trend` / `theme_capital` / `market` / `finance_stocks`，
+> 当前 6 个页面：`stock_temp` / `macro` / `a_share` / `hotspot_trend` / `market` / `finance_stocks`，
 > `SCHEMA_VERSION=5`。任何页面都不要改成 GET 直读库。
+> `theme_capital`（主题资金）已于 2026-11-27 整体下线：页面、API、抓取链路、独立云函数与产物行均已删除；历史快照表保留只读。
 
 
 ### 4. 初始化数据库
@@ -286,13 +287,11 @@ python run_server.py
 | 时刻 | 云函数 | 抓取内容 |
 |------|--------|---------|
 | **09:15** | `eventdrive-morning-news` | 新闻（东方财富）+ **市场行情**（纳斯达克100 / VIX / 美债） |
-| **21:34**（工作日） | `eventdrive-refresh` | 收盘整轮：宏观指标（日频；月频见下）/ 龙虎榜 / A 股指数行情（含宽基 ETF 净流入）/ 主题资金 / 股票温度计 |
+| **21:34**（工作日） | `eventdrive-refresh` | 收盘整轮：宏观指标（日频；月频见下）/ 龙虎榜 / A 股指数行情（含宽基 ETF 净流入）/ 股票温度计 |
 
-**主题资金在 21:34 收盘轮抓**（2026-11-27 起）：此前 11-22 ~ 11-26 由独立云函数
-`eventdrive-theme-capital` 在 22:10 单跑，但那个时段云端出口到东财 `push2` 连续三晚
-被断连（同晚 21:34 的其它东财域全部成功），数据一直停在 11-24。11-24 起它已精简为
-只抓 20 只当日行情、几秒完成，不再有当初拆分时的超时风险，故并回收盘轮快域并发组；
-`?domains=theme_capital` 单域补跑入口仍保留。独立的 22:10 云函数与触发器已下线。
+**主题资金（原 22:10 独立云函数）已于 2026-11-27 整体下线**：因该时段云端出口到
+东财 `push2` 连续断连、数据长期不更新，按用户要求删除页面与整条抓取链路；独立云函数
+`eventdrive-theme-capital` 及其触发器已删除，历史快照表保留只读、不再写入。
 
 A 股 15:00 收盘。收盘轮原定 16:17，2026-10-27 后移到 **21:34**：16:17 抓沪深300
 PE-TTM（中证估值表）时当日文件还没发布，拿到的 `as_of` 一直是上一交易日，PE / ERP
@@ -673,7 +672,7 @@ TASK_DAILY_QUOTA=8
 
 ## 前端资源与缓存
 
-- **所有曲线一律用 ECharts**（硬约定）：`static/js/echarts.min.js` 本地库，6 个图表页共用（市场行情 / 股市行情 / 热点趋势 / 主题资金 / 龙虎榜单 / 财务指标）。不使用外部 CDN，也不引入 Chart.js 或其他图表库；新增图表沿用「独立 `*_charts.js` + `echarts.init` + `chart-load-failed` 兜底」的现有模式。
+- **所有曲线一律用 ECharts**（硬约定）：`static/js/echarts.min.js` 本地库，5 个图表页共用（市场行情 / 股市行情 / 热点趋势 / 龙虎榜单 / 财务指标）。不使用外部 CDN，也不引入 Chart.js 或其他图表库；新增图表沿用「独立 `*_charts.js` + `echarts.init` + `chart-load-failed` 兜底」的现有模式。
 - 原 `static/js/chart.umd.min.js`（Chart.js 4.4.1）在全部页面迁移到 ECharts 后已无引用，2026-10-21 删除。
 - 静态资源统一带 `Cache-Control: public, max-age=31536000, immutable`，URL 上是 `?v=<内容哈希>`
   （`jinja_env.globals["static_ver"]` / `vendor_ver`，见下条）。

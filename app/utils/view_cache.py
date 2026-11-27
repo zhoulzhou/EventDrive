@@ -72,8 +72,6 @@ _STAMP_SOURCES: Dict[str, tuple] = {
     "a_share": (("market_prices", "date"),),
     # 热点趋势：数据只在定时抓取时变，命中率极高
     "hotspot_trend": (("daily_hotspots", "updated_at"),),
-    # 主题资金：快照表每天最多写一次（22:10），跨日累积趋势
-    "theme_capital": (("theme_capital_snapshots", "updated_at"),),
     # 全球行情：页面原本每次开页都把 market_prices 全表分页读两遍（4~8 次往返），
     # 改为物化快照。两个来源表都要覆盖：行情落库改 date，峰值重建改策略状态
     # updated_at，任一变化都要让页面自动拿到新数据。
