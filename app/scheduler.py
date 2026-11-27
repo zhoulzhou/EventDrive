@@ -684,12 +684,13 @@ async def close_session():
     **不含财务指标**：财务是按股票代码逐只查询的（无法全市场抓取），
     耗时且低频，改为在财务页面手动抓取（POST /api/finance/fetch）。
 
-    **不含主题资金**（2026-11-22 拆出）：原先逐只抓历史约 40~50s，排在最后时进程常被沙箱
-    回收、日志都不留（11-18~20 连续缺数）。改由独立云函数
-    `eventdrive-theme-capital` 在 22:10 单独点火。
+    **含主题资金**（2026-11-27 并回）：11-22 曾因逐只抓历史 40~50s 拆到独立云函数
+    22:10 单跑；11-24 起只抓 20 只当日行情、几秒完成。但 22:10 时段云端出口到东财
+    push2 连续三晚断连（同晚 21:34 其它东财域全成功），故并回收盘轮快域并发组。
+    它不读其它域结果，无依赖；失败记 failed 不影响其它域。
     """
     log_crawl("#" * 50)
-    log_crawl("### 收盘轮次 21:34：宏观 / 龙虎榜 / A股指数 / 股市热度（不含新闻/行情/主题资金） ###")
+    log_crawl("### 收盘轮次 21:34：宏观 / 龙虎榜 / A股指数 / 主题资金 / 股市热度（不含新闻/行情） ###")
     log_crawl("#" * 50)
     t0 = datetime.now()
 
@@ -700,11 +701,12 @@ async def close_session():
         refresh_macro_indicators(session=SESSION_CLOSE),
         refresh_lhb(session=SESSION_CLOSE),
         refresh_a_share_index(session=SESSION_CLOSE),
+        refresh_theme_capital(session=SESSION_CLOSE),
         return_exceptions=True,
     )
     for key, name, r in zip(
-        ["macro", "lhb", "a_share"],
-        ["宏观指标", "龙虎榜", "A股指数行情"],
+        ["macro", "lhb", "a_share", "theme_capital"],
+        ["宏观指标", "龙虎榜", "A股指数行情", "主题资金"],
         fast_results,
     ):
         if isinstance(r, Exception):
@@ -741,14 +743,6 @@ async def close_session():
         log_crawl(f"  ! 今日热点 生成异常: {e}")
         _write_crawl_log(task="hotspot", session=SESSION_CLOSE, source="hotspot",
                          item_count=0, status="failed", error_message=str(e)[:500])
-
-    # 主题资金（算力 / 人形机器人产业链）已于 2026-11-22 从收盘轮拆出，改由独立云函数
-    # eventdrive-theme-capital 在 22:10 单独点火。原因：它原先要逐只抓成分股历史
-    # 资金流（50 只串行 40+ 次 HTTP，单跑约 40~50s；11-24 改为只抓 20 只当日数据、
-    # 不再抓历史，但独立时间窗仍保留），排在收盘轮最后时，
-    # 进程常在它跑完前就被沙箱回收——连 failed 日志都来不及写（11-18~20 连续缺数）。
-    # 拆出后独立进程、独立时间窗，不再受收盘轮 800s deadline 收尾调度影响。
-    # 单域补跑入口仍保留在 crawl.py:_DOMAIN_TASKS（?domains=theme_capital）。
 
     log_crawl("#" * 50)
     log_crawl(f"收盘轮次完成，总耗时 {int((datetime.now() - t0).total_seconds())} 秒")

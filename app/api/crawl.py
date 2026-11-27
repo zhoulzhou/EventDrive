@@ -156,18 +156,18 @@ _daily_refresh_state = {
 # news 的当日结果，所以在 close_session 里排最后一步串行执行（见 scheduler.close_session），
 # 不要把它挪进并发的快域组，否则定调条会读到昨天的成交额与指数。
 #
-# **不含 theme_capital**（2026-11-22 拆出）：主题资金原先逐只抓成分股历史资金流
-# （50 只串行约 40~50s；11-24 改为只抓 20 只当日数据、不再抓历史），
-# 排在收盘轮最后时进程曾在它跑完前被沙箱回收、连 failed 日志都不留（11-18~20 连续缺数）。
-# 改由独立云函数 eventdrive-theme-capital 在 22:10 单独点火。
-# 单域补跑入口仍保留在 _DOMAIN_TASKS，?domains=theme_capital 可手动补。
-CLOSE_DOMAINS = ("macro", "lhb", "a_share", "stock_temp", "hotspot")
+# **含 theme_capital**（2026-11-27 并回收盘轮）：主题资金曾于 11-22 拆成独立云函数
+# 在 22:10 单跑（当时逐只抓历史要 40~50s，排在收盘轮最后会被沙箱回收）。11-24 起
+# 已改为只抓 20 只当日行情 + 涨停池、几秒完成；但 22:10 这个时段云端出口到东财
+# push2 连续三晚（11-24/25/26）被断连（同晚 21:34 的其它东财域全部成功），
+# 所以并回 21:34 收盘轮复用稳定窗口。它在 close_session 里归入快域并发组
+# （不读其它域结果，无依赖），失败记 failed 不影响其它域。
+CLOSE_DOMAINS = ("macro", "lhb", "a_share", "stock_temp", "hotspot", "theme_capital")
 # 可单独补跑的域集合（含 news / market —— 这两域由上午那轮负责，失败时手动补；
-# hotspot_llm 是收盘轮里紧跟日报的串行步骤，整轮已包含，但也可以单独补一次解读；
-# theme_capital 已拆成独立云函数定时跑）。
+# hotspot_llm 是收盘轮里紧跟日报的串行步骤，整轮已包含，但也可以单独补一次解读）。
 # 故意**不放进 CLOSE_DOMAINS**：它不是与其它域并发的一格，而是 hotspot 内部的第二步。
 # 放进去会让「显式传全量 domains」的判断和云函数 NEED 的语义都变复杂，且无收益。
-ALL_DOMAINS = ("news", "market", "hotspot_llm", "theme_capital") + CLOSE_DOMAINS
+ALL_DOMAINS = ("news", "market", "hotspot_llm") + CLOSE_DOMAINS
 
 # 单个数据域的补跑入口：key -> 协程工厂。
 # 为什么需要它：close_session 里各域并发，其中 legulegu 串行 6s 间隔，
@@ -182,7 +182,7 @@ _DOMAIN_TASKS = {
     "a_share": lambda: refresh_a_share_index(session="close"),
     "stock_temp": lambda: refresh_stock_temp(session="close"),
     "hotspot": lambda: refresh_hotspot(session="close"),
-    # 主题资金：算力 / 人形机器人产业链快照（慢域，单独补跑用）
+    # 主题资金：算力 / 人形机器人产业链快照（2026-11-27 起并入收盘轮，也可单独补跑）
     "theme_capital": lambda: refresh_theme_capital(session="close"),
     # 只补 AI 归因、不重抓日报：日报错了用 hotspot，解读失败/被清掉用这一格
     "hotspot_llm": lambda: refresh_hotspot_llm(session="close"),

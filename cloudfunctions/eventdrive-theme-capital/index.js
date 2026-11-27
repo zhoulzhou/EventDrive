@@ -88,27 +88,34 @@ async function fire() {
   throw lastErr || new Error('点火失败');
 }
 
-/** 读 crawl_logs，判断今天（北京时间）主题资金是否已落库。
+/** 读 crawl_logs，判断「本次点火之后」主题资金是否已落库。
+ *
+ * 2026-11-27：加 firedAt 时间门槛 + 只认 session=close。
+ * 原先只按「北京时间今天」判定，结果把**当日早上手动补数留下的 ok 日志**
+ * 当成本轮成功：11-26 22:10 点火后 19s 就读到 09:58 的 manual ok，误报
+ * landed=true 提前退出；真正的 close failed 日志 22:10:28 才写入，晚 1s，
+ * 云函数永远看不到 → 抓取连续失败却天天报成功。
+ * 现在只认 firedAt（点火时刻，UTC 毫秒）之后、session=close 的行，
+ * 手动补数不再干扰，且能读到本轮刚写的 failed。
  *
  * 2026-11-23：改成服务端按 task 精确点查。原先取「最近 60 行」再在 JS 里
  * 找 theme_capital，一旦当天 instance_boot 日志密集（沙箱频繁回收），刚写入的
  * 落库行会被挤出窗口，云函数一路轮询到 260s deadline 误报「未落库」。
  * 本域一天最多跑/补几次，取最近 10 行足够覆盖，也少扫行、少传行。
  */
-async function loggedToday() {
+async function loggedSince(firedAtMs) {
   const r = await request(
-    '/.cloud/database/rest/crawl_logs?select=crawl_time,task,item_count,status' +
+    '/.cloud/database/rest/crawl_logs?select=crawl_time,task,session,item_count,status' +
       '&task=eq.' + DOMAIN + '&order=crawl_time.desc&limit=10',
     { 'x-wb-webapp-access-key': KEY }
   );
   if (r.status !== 200) throw new Error('crawl_logs HTTP ' + r.status);
   const rows = JSON.parse(r.body);
-  const today = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
   for (const row of rows) {
     if (row.task !== DOMAIN) continue;
+    if (row.session !== 'close') continue; // 手动补数/其它会话不算本轮结果
     const t = new Date(String(row.crawl_time).replace(' ', 'T') + 'Z');
-    const d = new Date(t.getTime() + 8 * 3600 * 1000).toISOString().slice(0, 10);
-    if (d !== today) continue;
+    if (t.getTime() < firedAtMs - 2000) continue; // 点火前的旧日志一律不看（2s 容差）
     if (row.status === 'ok' || row.status === 'empty') {
       return {
         landed: true,
@@ -117,7 +124,7 @@ async function loggedToday() {
         items: row.item_count,
       };
     }
-    // 今天已有 failed 行：终局，不必再等
+    // 本轮已有 failed 行：终局，不必再等
     if (row.status === 'failed') {
       return {
         landed: false,
@@ -137,9 +144,11 @@ exports.main = async () => {
 
   // 1) 点火单域
   let igniteAt = bjtClock();
+  let firedAtMs = Date.now(); // 点火时刻（UTC 毫秒）——本轮日志的时间门槛
   try {
     const r = await fire();
     igniteAt = bjtClock();
+    firedAtMs = Date.now();
     out.ignite = r.body;
     out.step = 'ignited';
   } catch (e) {
@@ -153,7 +162,7 @@ exports.main = async () => {
   while (Date.now() < until) {
     await sleep(POLL_MS);
     try {
-      state = await loggedToday();
+      state = await loggedSince(firedAtMs);
     } catch (e) {
       console.log(`[poll ${elapsed()}s] 查日志失败: ${e.message}`);
       continue;
