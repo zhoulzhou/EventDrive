@@ -5,6 +5,7 @@ const compression = require("compression");
 const nunjucks = require("nunjucks");
 const config = require("./config");
 const scheduler = require("./scheduler");
+const lazyRefresh = require("./services/lazyRefresh");
 
 const pagesRouter = require("./routes/pages");
 const newsRouter = require("./routes/news");
@@ -37,6 +38,23 @@ function createApp() {
       fallthrough: true,
     })
   );
+
+  // 访问触发式按需刷新：空库/过期源在后台异步抓取（不阻塞响应）。
+  // 排除静态资源、健康检查、抓取控制自身，避免无意义触发与循环。
+  app.use((req, res, next) => {
+    const p = req.path;
+    if (
+      p.startsWith("/static") ||
+      p === "/health" ||
+      p.startsWith("/api/crawl")
+    ) {
+      return next();
+    }
+    setImmediate(() => {
+      try { lazyRefresh.checkAndTrigger(); } catch (_) { /* 只读+异步，失败不影响请求 */ }
+    });
+    next();
+  });
 
   app.get("/health", (req, res) => {
     let health = {};
