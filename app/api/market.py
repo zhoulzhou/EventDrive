@@ -336,12 +336,16 @@ async def cleanup_market_data(
     db: Session = Depends(get_db),
     auth: bool = Depends(require_auth),
 ):
-    """手动清理稀疏日期：删除当日 4 个行情指标中非空值数量 < 3 的行。
+    """手动清理纳斯达克100曲线的空值点：删除最近 30 个日期内该指标 value 为空的行。
 
-    用于减少历史走势曲线的断点；预计低频触发，仅在有需要时由用户手动调用。
+    2026-12-03 口径调整：页面只画纳指100一条曲线，旧规则按「同日 6 指标非空数 < 3」
+    连其他指标的行一起删，会误伤上方列表。现在只删纳指自己的空值行；
+    删完顺手失效 market 视图产物，让下次请求重建曲线、ETag 也跟着变。
     """
     try:
-        deleted = crud.cleanup_sparse_market_dates(db, DISPLAY_ORDER)
+        deleted = crud.cleanup_empty_market_values(db, symbol="NASDAQ100")
+        if deleted:
+            view_cache.invalidate("market")
         return {"status": "ok", "deleted": deleted}
     except Exception as e:
         logger.error(f"手动清理市场数据失败: {e}", exc_info=True)

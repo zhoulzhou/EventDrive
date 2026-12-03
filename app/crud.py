@@ -134,56 +134,55 @@ def upsert_market_price(db: Session, price: schemas.MarketPriceCreate) -> models
     return db_price
 
 
-def cleanup_sparse_market_dates(db: Session, symbols: List[str], limit: int = 30) -> int:
-    """删除"最近 N 个日期内、当日非空值数量 < 3"的行，保证历史曲线断点少、时间轴对齐。
+def cleanup_empty_market_values(db: Session, symbol: str = "NASDAQ100", limit: int = 30) -> int:
+    """删除最近 limit 个日期内「目标指标 value 为空」的行，减少曲线的断点。
 
-    规则：对给定 symbols（默认市场行情 4 指标），先取这些指标最近 limit 个日期的记录，
-    只在这批日期内统计每一天有非空值的指标个数，若某日不足 3 个指标有值，
-    则删除该日所有属于这些 symbol 的行。返回删除条数。
+    2026-12-03 口径调整：全球行情页只画纳斯达克100一条曲线，旧规则
+    「同日 6 指标非空数 < 3 就删掉该日全部指标行」会把纳指有值的日期误删，
+    也影响上方列表里其他指标。现在只删纳指100自己的空值行，其他 symbol
+    与有值行一律不动。
     """
     import logging
     logger = logging.getLogger(__name__)
 
     if _USE_CLOUD:
-        rows = _cdb.select_all(
-            T_MARKET_PRICE, columns="symbol,date,value",
-            filters={"symbol": "in.(" + ",".join(symbols) + ")"},
-            order="date.desc", max_rows=20000, context="cleanup_sparse_market_dates",
+        recent_rows = _cdb.select(
+            T_MARKET_PRICE, columns="date",
+            filters={"symbol": f"eq.{symbol}"},
+            order="date.desc", limit=limit,
+            context="cleanup_empty_market_values:recent",
         )
-        if not rows:
+        dates = []
+        for r in recent_rows or []:
+            d = str(r["date"])[:10]
+            if len(d) == 10 and d not in dates:
+                dates.append(d)
+        if not dates:
             return 0
-        # 最近 limit 个日期
-        recent_dates = []
-        for r in rows:
-            d = r["date"]
-            if d not in recent_dates:
-                recent_dates.append(d)
-            if len(recent_dates) >= limit:
-                break
-        # 统计每个日期的非空指标数
-        per_date: Dict[str, set] = {}
-        for r in rows:
-            if r["date"] in recent_dates and r["value"] is not None:
-                per_date.setdefault(r["date"], set()).add(r["symbol"])
-        sparse = [d for d in recent_dates if len(per_date.get(d, set())) < 3]
-        if not sparse:
+        # 只在这批日期里找空值行，一次带条件的 DELETE 删完（禁无条件的 delete）
+        null_rows = _cdb.select(
+            T_MARKET_PRICE, columns="date",
+            filters={"symbol": f"eq.{symbol}", "value": None,
+                     "date": "in.(" + ",".join(dates) + ")"},
+            context="cleanup_empty_market_values:nulls",
+        )
+        targets = sorted({str(r["date"])[:10] for r in null_rows or [] if r["date"]})
+        if not targets:
             return 0
-        deleted = 0
-        for d in sparse:
-            deleted += _cdb.delete(
-                T_MARKET_PRICE,
-                filters={"symbol": "in.(" + ",".join(symbols) + ")", "date": f"eq.{d}"},
-                context="cleanup_sparse_delete",
-            )
+        deleted = _cdb.delete(
+            T_MARKET_PRICE,
+            filters={"symbol": f"eq.{symbol}", "value": None,
+                     "date": "in.(" + ",".join(targets) + ")"},
+            context="cleanup_empty_market_values:delete",
+        )
         if deleted:
-            logger.info(f"清理稀疏日期数据: 删除 {deleted} 行 (日期: {sparse}, 非空指标数<3)")
+            logger.info(f"清理纳指100空值: 删除 {deleted} 行 (日期: {targets})")
         return deleted
 
-    # 取这些指标最近 limit 个日期（去重后按日期倒序取前 limit 个）
     recent_dates = [
         d[0]
         for d in db.query(models.MarketPrice.date)
-        .filter(models.MarketPrice.symbol.in_(symbols))
+        .filter(models.MarketPrice.symbol == symbol)
         .order_by(models.MarketPrice.date.desc())
         .limit(limit)
         .all()
@@ -191,32 +190,18 @@ def cleanup_sparse_market_dates(db: Session, symbols: List[str], limit: int = 30
     if not recent_dates:
         return 0
 
-    # 在最近这批日期中统计各 symbol 的非空数，找出不足 3 的日期
-    sparse_dates = [
-        row[0]
-        for row in db.query(models.MarketPrice.date)
-        .filter(
-            models.MarketPrice.symbol.in_(symbols),
-            models.MarketPrice.date.in_(recent_dates),
-        )
-        .group_by(models.MarketPrice.date)
-        .having(func.count(models.MarketPrice.value) < 3)
-        .all()
-    ]
-    if not sparse_dates:
-        return 0
-
     deleted = (
         db.query(models.MarketPrice)
         .filter(
-            models.MarketPrice.symbol.in_(symbols),
-            models.MarketPrice.date.in_(sparse_dates),
+            models.MarketPrice.symbol == symbol,
+            models.MarketPrice.date.in_(recent_dates),
+            models.MarketPrice.value.is_(None),
         )
         .delete(synchronize_session=False)
     )
     db.commit()
     if deleted:
-        logger.info(f"清理稀疏日期数据: 删除 {deleted} 行 (日期: {sparse_dates}, 非空指标数<3)")
+        logger.info(f"清理纳指100空值: 删除 {deleted} 行 (日期: {recent_dates})")
     return deleted
 
 

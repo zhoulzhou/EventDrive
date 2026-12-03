@@ -13,9 +13,9 @@
 
 <div class="chart-section">
     <div class="chart-header">
-        <h2>历史走势</h2>
+        <h2>纳斯达克100历史走势</h2>
         <div style="display:flex;align-items:center;gap:12px;">
-            <span class="chart-sub">X 轴统一时间 · Y 轴对齐 · 五面板联动</span>
+            <span class="chart-sub">仅展示纳斯达克100 · 悬停查看每日点位与回撤事件</span>
             <button id="cleanupBtn" type="button" class="cleanup-btn">清洗数据</button>
         </div>
     </div>
@@ -49,7 +49,7 @@ async function loadMarket() {
         const meta = document.getElementById('metaInfo');
         meta.textContent = `数据来源：${data.source} · 更新时间：${data.updated_at}`
             + ` · 行色阈值：当前值距区间最高点的回撤（纳指100 5/10%、美债2Y 3/6%、10Y 4/7%、黄金 7/11%、比特币 20/50%），`
-            + `VIX 恐慌指数按 20/30 绝对值；曲线仍逐档标出每档回撤事件`;
+            + `VIX 恐慌指数按 20/30 绝对值；纳指100曲线仍逐档标出每档回撤事件`;
 
         const head = `<div class="market-list-head"><span>指标</span><span>最新值</span>`
             + `<span>较上一记录</span><span>阈值状态</span><span>数据日期</span></div>`;
@@ -107,21 +107,14 @@ function renderRow(item) {
 }
 
 // ============================================================================
-// 历史走势：ECharts 单实例多 grid 方案
-// ----------------------------------------------------------------------------
-// 为什么不用 Chart.js：三个面板各自独立成图时，内置 X 轴网格依赖各自的
-// autoSkip 结果（面板高度不同 → 刻度数不同 → 竖线错开），
-// 而悬停联动竖线走 getPixelForValue、网格线走 getPixelForTick，两条路径
-// 本身就不一致。要对齐得手写插件 + 手动锁定 min/max 逐一打补丁。
-//
-// ECharts 的 axisPointer.link 就是为这个场景设计的：多个 grid 共用一套
-// category 轴，指示器与竖线由库统一计算，**天然像素级对齐**，无需手算。
+// 历史走势：单条曲线（纳斯达克100）+ 回撤事件标记
+// 2026-12-03 用户要求：全球行情页只保留纳斯达克100曲线，VIX/美债/黄金/比特币
+// 曲线从图中移除（上方指标列表仍展示全部指标的最新值）。
 // ============================================================================
-const HISTORY_H = 560;          // 五面板总高度（须与 CSS .history-wrap 的 height 一致）
-const PANEL_GAP = 30;           // 面板间距：需容下每行上方的指标名标题
-const AXIS_LABEL_W = 74;         // 固定 Y 轴标签宽度，保证五个 grid 左边界一致
+const HISTORY_H = 420;          // 单面板高度（须与 CSS .history-wrap 的 height 一致）
+const AXIS_LABEL_W = 74;        // 固定 Y 轴标签宽度
 
-const historySync = { allDates: [], valMap: {}, nameMap: {}, colorOf: {}, syms: [], chart: null, idx: -1 };
+const historySync = { allDates: [], valMap: {}, nameMap: {}, colorOf: {}, syms: ['NASDAQ100'], chart: null, idx: -1 };
 
 function formatVal(v, unit) {
     if (v == null) return '--';
@@ -181,130 +174,56 @@ async function renderAllHistory(items, bundled) {
         empty.textContent = '暂无历史数据';
         return;
     }
-    // 主接口已把全部历史一次性带回（服务端复用同一批查询结果，0 额外读库）。
-    // 只有访问旧版后端、响应里没有 histories 时才回退到逐 symbol 并发请求。
-    let results;
-    if (bundled && Object.keys(bundled).length) {
-        results = items.map(item => bundled[item.symbol]).filter(Boolean);
-    } else {
-        results = await Promise.all(items.map(item =>
-            fetchWithAuth(`/api/market/history?symbol=${encodeURIComponent(item.symbol)}`).then(r => r.json())
-        ));
+    // 主接口已把历史随主响应一次性带回；这里只取纳斯达克100。其余指标的
+    // 历史虽随响应返回，但不再画曲线（上方列表仍展示它们的最新值）。
+    let result = bundled && bundled.NASDAQ100;
+    if (!result) {
+        result = await fetchWithAuth('/api/market/history?symbol=NASDAQ100').then(r => r.json());
     }
-    const series = results.filter(d => d.status === 'ok' && d.points && d.points.length);
-    // 各 symbol 的 10% 回撤事件（峰值日期/值 + 低点日期/值），供图表标记
-    const eventsMap = {};
-    results.forEach(r => {
-        if (r.status === 'ok' && r.symbol && r.drawdown_events) eventsMap[r.symbol] = r.drawdown_events;
-    });
-    if (!series.length) {
+    if (!result || result.status !== 'ok' || !result.points || !result.points.length) {
         empty.style.display = 'flex';
-        empty.textContent = '暂无历史数据';
+        empty.textContent = '暂无纳斯达克100历史数据';
         return;
     }
     empty.style.display = 'none';
     empty.textContent = '';
 
-    // 统一时间轴：取所有指标日期并集并排序，缺失值填 null，
-    // 保证四条曲线端点对齐（不因部分指标缺数据而裁剪日期）
-    const nameMap = {};
-    const valMap = {};
-    series.forEach(s => {
-        nameMap[s.symbol] = s.name;
-        valMap[s.symbol] = {};
-        s.points.forEach(p => valMap[s.symbol][p.date] = p.value);
-    });
-    const allDates = [...new Set(series.flatMap(s => s.points.map(p => p.date)))].sort();
-
-    const mk = (sym, color, fill) => ({
-        label: nameMap[sym] || sym,
-        color,
-        fill,
-        data: allDates.map(d => (valMap[sym] && valMap[sym][d] != null) ? valMap[sym][d] : null)
-    });
-    const nasdaq = mk('NASDAQ100', '#2563eb', true);
-    const vix = mk('VIXCLS', '#ef4444', false);
-    const dgs2 = mk('DGS2', '#059669', false);
-    const dgs10 = mk('DGS10', '#f59e0b', false);
-    const gold = mk('GOLD', '#b8860b', false);
-    const btc = mk('BTC', '#f7931a', true);
+    const nameMap = { NASDAQ100: result.name || '纳斯达克100' };
+    const valMap = { NASDAQ100: {} };
+    result.points.forEach(p => valMap.NASDAQ100[p.date] = p.value);
+    const allDates = result.points.map(p => p.date).sort();
+    const nasdaq = {
+        label: nameMap.NASDAQ100,
+        color: '#2563eb',
+        fill: true,
+        data: allDates.map(d => (valMap.NASDAQ100[d] != null) ? valMap.NASDAQ100[d] : null)
+    };
 
     Object.assign(historySync, {
         allDates,
         valMap,
         nameMap,
-        colorOf: {
-            NASDAQ100: '#2563eb', VIXCLS: '#ef4444', DGS2: '#059669', DGS10: '#f59e0b',
-            GOLD: '#b8860b', BTC: '#f7931a',
-        },
-        syms: ['NASDAQ100', 'VIXCLS', 'DGS2', 'DGS10', 'GOLD', 'BTC'],
+        colorOf: { NASDAQ100: '#2563eb' },
+        syms: ['NASDAQ100'],
         idx: -1,
     });
 
-    // ---- 五个 grid 的纵向布局：等高，底部留出 X 轴标签空间 ----
-    // ⚠️ 五个 grid 的 left 必须完全相同，绘图区左边界才会严格对齐；
-    //    固定留出 AXIS_LABEL_W 给 Y 轴数值，标签有无都不影响曲线起点。
-    const topPad = 22;           // 顶部留白：第一行标题要放在 grid 上方
-    const xAxisH = 20;
-    const panelH = (HISTORY_H - topPad - xAxisH - PANEL_GAP * 4) / 5;
-    const grids = [0, 1, 2, 3, 4].map(i => ({
-        left: AXIS_LABEL_W,
-        right: 26,
-        // 每行网格再下移一点，给标题让位
-        top: topPad + i * (panelH + PANEL_GAP),
-        height: panelH,
-    }));
-    // 每个 grid 一套 category 轴，但都指向**同一份** allDates；
-    // axisPointer.link 让五者的指示器联动，竖线由库保证对齐。
-    const mkCatAxis = (gridIndex, showLabels) => ({
-        type: 'category',
-        gridIndex,
-        data: allDates,
-        boundaryGap: false,
-        axisLine: { show: false },
-        axisTick: { show: false },
-        splitLine: { show: true, lineStyle: { color: '#f0f3f6', width: 1 } },
-        axisLabel: showLabels
-            ? {
-                show: true, color: '#9aa3ab', fontSize: 10, margin: 8,
-                interval: Math.max(1, Math.ceil(allDates.length / 8) - 1),
-                hideOverlap: true,
-                formatter: v => String(v).slice(5),   // 只显示 MM-DD，省宽度
-            }
-            : { show: false },
-    });
-    // 每个面板都显示 Y 轴数值（原来只有第一面板显示，其余像空面板）；
-    // scale:true让 Y 轴贴着数据范围走，曲线起伏才看得出来。
-    const mkValAxis = (gridIndex, unit, name) => ({
-        type: 'value',
-        gridIndex,
-        scale: true,
-        splitNumber: 3,
-        axisLine: { show: false },
-        axisTick: { show: false },
-        splitLine: { show: true, lineStyle: { color: '#f0f3f6', width: 1 } },
-        axisLabel: {
-            show: true,
-            color: '#9aa3ab', fontSize: 10, margin: 8,
-            showMinLabel: false, showMaxLabel: false,
-            formatter: v => (unit === '%' ? Number(v).toFixed(1) : compactNumber(v)),
-        },
-    });
-
-    const lineSeries = (s, gridIndex, yAxisIndex = 0) => ({
+    // ---- 单 grid 布局：顶部留出指标名标题，底部留出 X 轴标签 ----
+    const topPad = 24;
+    const grid = { left: AXIS_LABEL_W, right: 26, top: topPad, bottom: 34 };
+    const lineSeries = (s, gridIndex) => ({
         name: s.label,
         type: 'line',
         xAxisIndex: gridIndex,
         yAxisIndex: gridIndex,
         data: s.data,
-        // 比特币刚上线只有一个点，showSymbol:false 会画不出任何东西；
         // 数据点少（<=2）时强制显示圆点，历史积累后自动回到细线。
         showSymbol: s.data.filter(v => v != null).length <= 2,
         symbol: 'circle',
         symbolSize: 7,
         smooth: 0.3,
         connectNulls: false,
-        lineStyle: { width: 1.6, color: s.color },
+        lineStyle: { width: 1.8, color: s.color },
         itemStyle: { color: s.color },
         areaStyle: s.fill ? { color: s.color + '18' } : undefined,
         z: 3,
@@ -313,9 +232,7 @@ async function renderAllHistory(items, bundled) {
     const option = {
         animation: false,
         backgroundColor: 'transparent',
-        // ★ 核心：五个 grid 的 X 轴指示器联动，竖线必然连成一条
         axisPointer: {
-            link: [{ xAxisIndex: 'all' }],
             label: { show: false },
             lineStyle: { color: 'rgba(37,99,235,0.6)', width: 1.5, type: [4, 4] },
             triggerTip: false,
@@ -333,40 +250,45 @@ async function renderAllHistory(items, bundled) {
             padding: 0,
             textStyle: { color: 'transparent' },
         },
-        grid: grids,
-        // 每行左侧的指标名，让五个面板一眼可辨（原来只有图例在下方，脱离上下文看不知道谁是谁）
+        grid: [grid],
         title: [
-            { text: '纳斯达克100', left: 6, top: grids[0].top - 2,
-              textStyle: { fontSize: 11, fontWeight: 'bold', color: '#5b6570' } },
-            { text: 'VIX 恐慌指数', left: 6, top: grids[1].top - 2,
-              textStyle: { fontSize: 11, fontWeight: 'bold', color: '#5b6570' } },
-            { text: '美债收益率 2年 / 10年', left: 6, top: grids[2].top - 2,
-              textStyle: { fontSize: 11, fontWeight: 'bold', color: '#5b6570' } },
-            { text: 'COMEX黄金（美元/盎司）', left: 6, top: grids[3].top - 2,
-              textStyle: { fontSize: 11, fontWeight: 'bold', color: '#5b6570' } },
-            { text: '比特币（美元）', left: 6, top: grids[4].top - 2,
+            { text: '纳斯达克100', left: 6, top: grid.top - 2,
               textStyle: { fontSize: 11, fontWeight: 'bold', color: '#5b6570' } },
         ],
-        xAxis: [0, 1, 2, 3, 4].map(i => mkCatAxis(i, i === 4)),
-        yAxis: [
-            mkValAxis(0, '', nasdaq.label),
-            mkValAxis(1, '', vix.label),
-            mkValAxis(2, '%', dgs2.label),
-            mkValAxis(3, '', gold.label),
-            mkValAxis(4, '', btc.label),
-        ],
-        series: [
-            lineSeries(nasdaq, 0),
-            lineSeries(vix, 1),
-            lineSeries(dgs2, 2),
-            lineSeries(dgs10, 2),
-            lineSeries(gold, 3),
-            lineSeries(btc, 4),
-        ],
+        xAxis: [{
+            type: 'category',
+            gridIndex: 0,
+            data: allDates,
+            boundaryGap: false,
+            axisLine: { show: false },
+            axisTick: { show: false },
+            splitLine: { show: true, lineStyle: { color: '#f0f3f6', width: 1 } },
+            axisLabel: {
+                show: true, color: '#9aa3ab', fontSize: 10, margin: 8,
+                interval: Math.max(1, Math.ceil(allDates.length / 8) - 1),
+                hideOverlap: true,
+                formatter: v => String(v).slice(5),   // 只显示 MM-DD，省宽度
+            },
+        }],
+        yAxis: [{
+            type: 'value',
+            gridIndex: 0,
+            scale: true,
+            splitNumber: 5,
+            axisLine: { show: false },
+            axisTick: { show: false },
+            splitLine: { show: true, lineStyle: { color: '#f0f3f6', width: 1 } },
+            axisLabel: {
+                show: true, color: '#9aa3ab', fontSize: 10, margin: 8,
+                showMinLabel: false, showMaxLabel: false,
+                formatter: v => compactNumber(v),
+            },
+        }],
+        series: [lineSeries(nasdaq, 0)],
     };
 
-    // 回撤事件标记：纳斯达克面板上的峰值（绿三角）与低点（红圆）
-    const events = eventsMap['NASDAQ100'] || [];
+    // 回撤事件标记：纳斯达克100曲线上的峰值（绿三角）与低点（红圆）
+    const events = result.drawdown_events || [];
     if (events.length) {
         option.series.push({
             name: 'drawdown',
@@ -428,7 +350,7 @@ async function renderAllHistory(items, bundled) {
     // 容器尺寸变化时重绘（左右面板布局在响应式下会变）
     window.addEventListener('resize', () => chart.resize());
 
-    buildLegend([nasdaq, vix, dgs2, dgs10, gold, btc]);
+    buildLegend([nasdaq]);
 }
 
 let currentMousePos = [-1, -1];
@@ -451,7 +373,7 @@ function escapeHtml(text) {
 }
 
 document.getElementById('cleanupBtn').addEventListener('click', async () => {
-        if (!confirm('确认清洗历史走势数据？将删除同日非空指标数不足 3 的记录，减少曲线断点。')) return;
+        if (!confirm('确认清洗纳斯达克100曲线？将删除最近 30 个交易日中纳指100无值的记录，其他指标数据不受影响。')) return;
         const btn = document.getElementById('cleanupBtn');
         btn.disabled = true;
         btn.textContent = '清洗中...';
@@ -459,7 +381,7 @@ document.getElementById('cleanupBtn').addEventListener('click', async () => {
             const resp = await fetchWithAuth('/api/market/cleanup', { method: 'POST' });
             const data = await resp.json();
             if (data.status === 'ok') {
-                alert(data.deleted > 0 ? `已清洗最近 30 条中的 ${data.deleted} 条记录，请手动刷新页面查看` : '最近 30 条中没有需要清洗的数据');
+                alert(data.deleted > 0 ? `已清洗最近 30 个交易日中的 ${data.deleted} 条纳指100空值记录，请手动刷新页面查看` : '最近 30 个交易日中没有需要清洗的纳指100空值记录');
             } else {
                 alert('清洗失败：' + (data.message || '未知错误'));
             }
@@ -622,11 +544,11 @@ document.getElementById('cleanupBtn').addEventListener('click', async () => {
     border-radius: 10px;
     overflow: hidden;
 }
-/* ECharts 单实例五 grid：容器高度须与 JS 里的 HISTORY_H 一致，
+/* ECharts 单 grid：容器高度须与 JS 里的 HISTORY_H 一致，
    否则 grid 布局与容器不匹配。改高度时两处同步改。 */
 .panel .history-wrap {
     position: relative;
-    height: 560px;
+    height: 420px;
     width: 100%;
 }
 .chart-legend {
