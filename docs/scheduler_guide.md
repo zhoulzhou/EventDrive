@@ -283,7 +283,7 @@ python run_server.py    # 或 ./start.sh / start.bat
 ### 页面指标显示为空
 
 1. 该指标可能未配置策略配置（`data/market_strategy.json`），检查 JSON 格式是否正确
-2. 若整页空白，检查 `market_prices` 是否为空；页面不会自动抓取，需手动 `POST /api/market/refresh` 补数，或等 09:15 定时任务
+2. 若整页空白，检查 `market_prices` 是否为空；页面不会自动抓取，需手动 `POST /api/market/refresh` 补数，或等 10:45 定时任务
 
 ### 数据重复写入
 

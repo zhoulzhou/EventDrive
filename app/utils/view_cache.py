@@ -56,7 +56,7 @@ logger = logging.getLogger(__name__)
 
 T_VIEW = "view_snapshots"
 # 11-25 恢复指纹产物层：口径与 v4 内存产物不同，bump 让线上残留行一次性失效。
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6  # 2026-12-03: /market 的 updated_at 改为「各指标全部发布完成时刻」，产物口径变了
 MAX_AGE_HOURS = 30
 
 # ETag 指纹的进程内短缓存（秒）。一次开页会连发多个接口请求、各算一次 ETag，

@@ -45,6 +45,33 @@ def _valid_points(rows) -> list:
     return out
 
 
+def _fmt_timestamp(value) -> Optional[str]:
+    """把 ORM datetime / PostgREST ISO 字符串统一成 `YYYY-MM-DD HH:MM:SS`。"""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d %H:%M:%S")
+    return str(value).strip().replace("T", " ")[:19] or None
+
+
+def _published_at(latest: dict, display_order: dict) -> Optional[str]:
+    """这批指标「全部发布完成」的时刻：各指标最新一行 updated_at 的最大值。
+
+    不能用 datetime.now()——那是缓存产物重建的时刻，开页/清缓存就会变，
+    并非数据真正落库的时刻。某个指标后补（如 VIX 补 12-02）时，这个值会
+    跟着最后写入的那一行走，正好表示「几个数据都发布了」。
+    """
+    stamps = []
+    for sym in display_order:
+        rows = latest.get(sym)
+        if not rows:
+            continue
+        ts = _fmt_timestamp(getattr(rows[0], "updated_at", None))
+        if ts:
+            stamps.append(ts)
+    return max(stamps) if stamps else None
+
+
 def _build_histories(hist_map: dict) -> dict:
     """把批量取到的历史组装成与 /market/history 逐字一致的响应体。
 
@@ -118,13 +145,16 @@ async def get_market_data(
 ):
     """返回纳斯达克指数、VIX、美债2年期/10年期、黄金、比特币的当前值。
 
-    纯读库接口：不在此处触发任何抓取。数据由 09:15 定时任务与手动补跑接口
+    纯读库接口：不在此处触发任何抓取。数据由 10:45 定时任务与手动补跑接口
     （POST /api/market/refresh）负责落库；库空时返回空 items（2026-11-24 移除
     「首次部署兜底同步抓取」，避免页面加载撞反代 60s 超时）。
 
     2026-11-25 起与其他展示页一样走 view_cache 产物 + 指纹 ETag：原本每次开页
     都把 market_prices 全表分页读两遍（latest + histories，约 4~8 次云库往返），
     现在数据没变直接 304，变了才重建一次产物。
+
+    2026-12-03 起响应里的 `updated_at` = 各指标最新行 `updated_at` 的最大值
+    （即「这一批数据全部发布完成的时刻」），不再是缓存产物重建时刻。
 
     列表行着色口径（2026-11-22 用户确认）：当前值相对**区间最高点的回撤**，
     各指标阈值见 DRAWDOWN_LEVELS；VIX 是恐慌指数，回撤语义相反，仍按绝对值
@@ -149,6 +179,7 @@ async def get_market_data(
           order = {sym: i for i, sym in enumerate(DISPLAY_ORDER)}
           items = [it for it in items if it["symbol"] in order]
           items.sort(key=lambda it: order[it["symbol"]])
+          published_at = _published_at(latest, order)
 
           # 历史一次性批量取（云库下逐个取是 N 次往返，每次 0.25~0.9s）：
           # 既用于区间高点回撤分级，也用于纳指100 的区间摆动说明。
@@ -223,7 +254,8 @@ async def get_market_data(
               "status": "ok",
               "items": items,
               "histories": histories,
-              "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+              # 顶部「更新时间」= 全部指标都发布完成的时刻，不是缓存重建时刻
+              "updated_at": published_at or "—",
               "source": "Nasdaq / CBOE / 美国财政部 / COMEX黄金 / 比特币（腾讯·东财·新浪·FRED 兜底）",
           }
         except Exception as e:

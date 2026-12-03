@@ -63,6 +63,7 @@ import httpx
 from app.database import SessionLocal
 from app import crud, schemas
 from app.market_strategy import advance, rebuild_state
+from app.utils import view_cache
 from app.utils.anti_crawl import get_limiter, RateLimitExceeded
 
 logger = logging.getLogger(__name__)
@@ -215,7 +216,7 @@ def _is_us_market_open(today: date) -> bool:
 def latest_closed_session(now_et: Optional[datetime] = None) -> str:
     """最近一个**已收盘**的美股交易日（YYYY-MM-DD）。
 
-    取数时刻（北京时间 9:15 / 21:34 = 美东 21:15 / 09:34）决定了这个日期：
+    取数时刻（北京时间 10:45 / 21:34 = 美东 21:45 / 09:34）决定了这个日期：
     - 美东 16:05 之后（或非交易日）→ 当天/前一个交易日已收盘；
     - 美东盘中或开盘前 → 只能取到上一个交易日。
 
@@ -237,7 +238,7 @@ def latest_closed_session(now_et: Optional[datetime] = None) -> str:
 def in_post_close_window(expected: str, now_et: Optional[datetime] = None) -> bool:
     """当前是否处于 expected 这个交易日的「收盘后」写入窗口。
 
-    常态定时点是北京时间 09:15 = 美东前一日 21:15，此时 ``now_et.date()``
+    常态定时点是北京时间 10:45 = 美东前一日 21:45，此时 ``now_et.date()``
     与 expected 相同且已过 16:05；美东盘前/盘中（含周末）则为 False，
     实时报价不得冒充该交易日的收盘价。
     """
@@ -908,6 +909,15 @@ async def refresh_market_data(force: bool = False) -> Dict[str, Any]:
 
     items = await fetch_market_points(expected)
     summary = await asyncio.to_thread(save_market_prices, items, expected)
+    if summary.get("saved"):
+        # market 视图指纹取的是 market_prices 的最大 date。补「中间缺口」时
+        # 最大日期可能本来就是 expected（其他指标已写入），指纹不变会让产物
+        # 一直停在旧数据（实测 12-03 补 VIX 12-02 后页面仍显示 12-01）。
+        # 有新增行就精确失效这一个视图，下次开页重建，ETag 也跟着变。
+        try:
+            view_cache.invalidate("market")
+        except Exception as e:  # noqa: BLE001 —— 缓存失效失败不影响本轮落库
+            logger.warning(f"market 视图产物失效失败: {e}")
     return {
         "items": items,
         "summary": summary,
