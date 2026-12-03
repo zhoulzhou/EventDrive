@@ -23,6 +23,19 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+# 按域记录正在跑的任务：慢域（stock_temp）跑它的，快域（market/macro）跑自己的，
+# 只要域不重叠就允许并行点火。`running` 字段仍表示「是否有任意一轮在跑」。
+_daily_refresh_lock = threading.Lock()
+_running_domains: set = set()
+_daily_refresh_state = {
+    "running": False,
+    "started_at": None,
+    "finished_at": None,
+    "result": None,
+    "error": None,
+    "domains": [],          # 正在跑的域（便于排查「卡在哪个域」）
+}
+
 # 收盘轮（close_session）实际抓取的域。新闻域已于 2026-12-03 整体下线
 # （东方财富抓取与 news 表全删），不再有任何 news 入口。
 #
