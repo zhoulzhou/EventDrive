@@ -1,10 +1,10 @@
 /**
- * CloudBase 云函数：EventDrive 早间新闻抓取（北京时间 9:15）
+ * CloudBase 云函数：EventDrive 早间行情抓取（北京时间 9:15）
  *
  * 与收盘函数 eventdrive-refresh 的区别：
- * 1. **只抓 news + market 两个域**（用 `?domains=news,market`），
+ * 1. **只抓 market 一个域**（用 `?domains=market`）；新闻已于 2026-12-03 整体下线。
  *    不跑宏观/热点/股市热度这些「A 股收盘后才有意义」的域
- * 2. 等待时间短得多（新闻 10~30 秒 + 行情 20~40 秒，故只等 3 段 × 60 秒）
+ * 2. 等待时间短得多（行情 20~40 秒，故只等 3 段 × 60 秒）
  *
  * ⚠️ 为什么 market 也放在早上（2026-10-31 加）：
  *    美股收盘是北京时间凌晨 4~5 点，收盘轮跑在 21:34（美东 09:34，刚开盘），
@@ -12,8 +12,8 @@
  *    早上 9:15（美东前一天 21:15，早已收盘）跑一次 market，周二~周六都能拿到
  *    刚刚结束的那个交易日，周末不再掉一天。
  *
- * 为什么要单独一个函数（且新闻已独立于收盘轮）：收盘函数跑三个域要 3~7 分钟，函数必须等那么久；
- * 早上只补新闻的话，等那么久纯属浪费配额与超时风险。
+ * 为什么要单独一个函数：收盘函数跑多个域要 3~7 分钟，函数必须等那么久；
+ * 早上只补行情的话，等那么久纯属浪费配额与超时风险。
  *
  * ⚠️ 2026-10-31 起 market **只在这一轮抓**（晚上 21:34 那轮已不再抓行情），
  *    所以校验从「/daily-status 说不跑了」改成「crawl_logs 里今天真有 ok/empty 行」，
@@ -41,7 +41,7 @@ function urlFor(path) {
   return BASE + path + (path.indexOf('?') >= 0 ? '&' : '?') + 'sharecode=' + SHARECODE;
 }
 
-const NEED = ['news', 'market'];
+const NEED = ['market'];
 const DOMAINS = NEED.join(',');
 
 function request(path, headers, method) {
@@ -70,7 +70,7 @@ const elapsed = () => Math.round((Date.now() - START) / 1000);
 /** 读 crawl_logs，返回「今天（北京时间）已落库 / 失败」的域集合。
  *
  * 2026-11-23：服务端排除 instance_boot，避免沙箱回收日志占满 limit=30 窗口、
- * 把 news / market 的落库行挤出，导致早间轮误判缺数。
+ * 把 market 的落库行挤出，导致早间轮误判缺数。
  */
 async function readLanded() {
   const landed = {};
@@ -129,7 +129,7 @@ exports.main = async (event, context) => {
   const cookie = { Cookie: 'session_token=' + TOKEN };
   const out = { ok: false, step: 'start' };
 
-  // 1) 点火（只抓 news）。接口立即返回，抓取在沙箱后台跑。
+  // 1) 点火（只抓 market）。接口立即返回，抓取在沙箱后台跑。
   //    2026-10-26：加 3 次重试（间隔 15s）—— 沙箱冷启动时首个请求常超过
   //    本函数 40s 的单请求超时，一次失败就 return 会让整轮彻底落空。
   try {
@@ -156,7 +156,7 @@ exports.main = async (event, context) => {
     return { ok: false, step: 'ignite_failed', error: String(e.message).slice(0, 300) };
   }
 
-  // 2) 轮询 crawl_logs 直到 news/market 都落库（最多 3 段 × 60 秒 = 3 分钟）
+  // 2) 轮询 crawl_logs 直到 market 落库（最多 3 段 × 60 秒 = 3 分钟）
   //    2026-10-31 改：原来靠 /daily-status 的 running 判断「跑完了」，但那只说明
   //    后台线程结束，不说明**落库成功**；行情现在是唯一的自动窗口（晚上那轮已不抓），
   //    必须确认真落了库，否则页面会整天停在前一天。

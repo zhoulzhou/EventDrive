@@ -1,9 +1,9 @@
 # EventDrive
 
-基于 FastAPI 的财经资讯抓取应用。定时从**东方财富**公开接口抓取新闻，落库到 SQLite / 云库，首页展示当日新闻。
+基于 FastAPI 的金融市场数据应用。定时抓取行情、宏观、龙虎榜与热点等数据，落库到云数据库，各页面只展示最新结果。
 
-> 抓取链路：**定时任务 → 接口爬虫 → SQLite → Web 页面**。
-> 不含浏览器自动化、不含大模型分析、不含飞书推送。
+> 抓取链路：**云函数定时任务 → 接口爬虫 → 云数据库 → Web 页面**。
+> 新闻抓取于 2026-12-03 下线；AI 归因仍用于今日热点解读。
 
 ## 技术栈
 
@@ -19,19 +19,10 @@
 
 ## 数据来源
 
-### 新闻（1 个源：东方财富）
+### 新闻：已下线（2026-12-03）
 
-通过公开 JSON 接口抓取，无需登录、无需 Cookie：
-
-| 源 | 接口 | 返回格式 |
-|----|------|----------|
-| **东方财富** | `np-listapi.eastmoney.com/comm/web/getNewsByColumns`（财经导读，`column=345`） | 标准 JSON |
-| | `newsapi.eastmoney.com/kuaixun/v1/getlist_102_ajaxResult_50_1_.html`（7x24 快讯补量） | `var ajaxResult={...};` 需剥壳 |
-
-以 `ctime`（秒级 Unix 时间戳，北京时间）作为发布时间，按 URL 去重，列表按发布时间倒序。抓到的新闻全部写入 `news` 表。
-
-> **2026-10-24 起新闻源只保留东方财富**：同花顺（`app/crawlers/ths.py`）、新浪财经（`app/crawlers/sina.py`）两个抓取器已删除，
-> 编排里的 `news_sources` 只剩 `EastmoneyDepthCrawler`。库里早期入库的同花顺 / 新浪旧数据仍可查询，但不再新增。
+东方财富新闻抓取、`news` 表数据、新闻 API 与页面、今日热点/AI 归因里的新闻字段均已整体删除。
+`/home` 已改为各功能入口导航页，`/today` 的热点日报与 AI 归因照常工作，只是不再有「今日大事」时间轴和相关新闻篇数。
 
 ### 其他数据域
 
@@ -102,8 +93,7 @@ EventDrive/
 │   ├── scheduler.py            # APScheduler 编排
 │   ├── market_strategy.py      # 峰值回撤策略引擎
 │   ├── api/                    # API router
-│   │   ├── news.py             # 新闻列表 / 详情
-│   │   ├── crawl.py            # 手动触发抓取 + 抓取状态
+│   │   ├── crawl.py            # 每日抓取编排 + 状态查询
 │   │   ├── login.py            # 登录鉴权
 │   │   ├── market.py           # 全球行情（美股）
 │   │   ├── a_share.py          # 股市行情（A 股指数：上证指数 / 科创50）
@@ -113,8 +103,6 @@ EventDrive/
 │   │   ├── stock_temp.py       # 股票温度计
 │   │   └── lhb.py              # 龙虎榜
 │   ├── crawlers/
-│   │   ├── base.py             # BaseCrawler / NewsItem
-│   │   ├── eastmoney_depth.py  # 东方财富（接口方式，唯一新闻源）
 │   │   └── market_data.py      # 市场行情
 │   ├── utils/                  # 工具模块
 │   │   ├── index_daily.py      # A 股指数日线（上证 / 科创50，多源降级 + 今年以来回填）
@@ -149,8 +137,6 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-> 新闻抓取已改为纯接口调用，**无需再执行 `playwright install`**。
-
 ### 3. 配置环境变量
 
 ```bash
@@ -165,8 +151,6 @@ cp .env.example .env
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | `DATABASE_URL` | `sqlite:///./data/db.sqlite3` | 数据库路径 |
-| `NEWS_PER_SOURCE` | `10` | 每个源保留的最大条数 |
-| `NEWS_TIME_RANGE_HOURS` | `24` | 只保留最近 N 小时的新闻 |
 | `MIN_DELAY` / `MAX_DELAY` | `2` / `5` | 随机延时区间（秒） |
 | `RATE_LIMIT_MIN_INTERVAL` | `3.0` | 同 host 最小请求间隔（秒） |
 | `RATE_LIMIT_BURST` | `3` | 令牌桶突发容量 |
@@ -190,7 +174,6 @@ cp .env.example .env
 
 | 位置 | 原来 | 现在 |
 |---|---|---|
-| 新闻列表 `crud.get_news_list` | 整表 5907 行分 6 页拉回内存过滤 | 时间过滤/排序/分页下推给 PostgREST，并裁掉 `content` 列 |
 | 行情页策略状态 | 每个指标查一次（N 次往返） | 一次 `symbol=in.(...)` 批量取 |
 | 静态资源 | `no-store`，1MB 的 echarts 每次重下 | `immutable` 长缓存 + 内容哈希版本号（重启不变），echarts 独立 `vendor_ver` |
 | 响应压缩 | 无（299KB 的 JSON 裸传） | `GZipMiddleware`，约 1/7 |
@@ -286,7 +269,7 @@ python run_server.py
 
 | 时刻 | 云函数 | 抓取内容 |
 |------|--------|---------|
-| **09:15** | `eventdrive-morning-news` | 新闻（东方财富）+ **市场行情**（纳斯达克100 / VIX / 美债） |
+| **09:15** | `eventdrive-morning-news` | **市场行情**（纳斯达克100 / VIX / 美债） |
 | **21:34**（工作日） | `eventdrive-refresh` | 收盘整轮：宏观指标（日频；月频见下）/ 龙虎榜 / A 股指数行情（含宽基 ETF 净流入）/ 股票温度计 |
 
 **主题资金（原 22:10 独立云函数）已于 2026-11-27 整体下线**：因该时段云端出口到
@@ -297,8 +280,7 @@ A 股 15:00 收盘。收盘轮原定 16:17，2026-10-27 后移到 **21:34**：16
 PE-TTM（中证估值表）时当日文件还没发布，拿到的 `as_of` 一直是上一交易日，PE / ERP
 的历史表因此慢一天。
 
-**新闻只在 09:15 抓一轮**，收盘轮不再重复抓（2026-10-24 起），省掉一次东财新闻翻页；
-新闻域仍保留在 `?domains=news` 的补跑入口里，需要时可手动补。
+**新闻已于 2026-12-03 整体下线**：抓取器、news 表数据、页面与 API 全删，早间云函数只等 market 落库。
 
 **市场行情也只在 09:15 抓**（2026-10-31 起）。9:15 北京 = 前一天 21:15 美东，美股
 早已收盘，拿到的是刚结束的交易日；而 21:34 北京 = 09:34 美东，美股当日刚开盘，
@@ -360,13 +342,13 @@ COMEX黄金 / 比特币在同一轮抓取，不再「核心齐了只刷黄金比
 定时抓取**不由 Web 进程调度**，而是由 CloudBase 云函数在上述时刻调用接口点火：
 
 ```bash
-POST /api/crawl/daily-refresh               # 整轮（macro/lhb/a_share/stock_temp，不含新闻与行情）
-POST /api/crawl/daily-refresh?domains=news,market  # 早间函数用这个
+POST /api/crawl/daily-refresh               # 整轮（macro/lhb/a_share/stock_temp/hotspot）
+POST /api/crawl/daily-refresh?domains=market  # 早间函数用这个
 POST /api/crawl/daily-refresh?domains=macro # 补跑单个域
 GET  /api/crawl/daily-status                # 查进度
 ```
 
-可补跑数据域：`news` / `market` / `macro` / `lhb` / `a_share` / `stock_temp`。
+可补跑数据域：`market` / `macro` / `lhb` / `a_share` / `stock_temp` / `hotspot`。
 接口**点火后台线程后立即返回**（反代硬超时 60 秒，而整轮要 3~7 分钟，同步必 504），
 实际进度查 `/api/crawl/daily-status`。
 
@@ -405,7 +387,6 @@ GET  /api/crawl/daily-status                # 查进度
 
 | 数据 | 唯一键 | 覆盖行为 |
 |------|--------|---------|
-| 新闻 | `url` | **累积去重**：只补充新发生的新闻，不删除已有 |
 | 市场行情 | `symbol` + `date` | 当天记录被收盘值替换 |
 | 宏观 / 股票温度 | 按 `key` 更新最新值 | 历史表按日期追加，趋势曲线完整 |
 | 龙虎榜 | `trade_date` + `trade_id`（席位再 + `flag`/`seq`） | 按日**先删后写**：东财盘中会修正金额与名次，重抓即整日对齐 |
@@ -427,11 +408,8 @@ GET  /api/crawl/daily-status                # 查进度
 ## 抓取规则
 
 - **数量限制**：每个源最多保留 `NEWS_PER_SOURCE` 条（默认 10）
-- **时间范围**：抓取时仅保留最近 `NEWS_TIME_RANGE_HOURS` 小时的新闻（默认 24）
-- **去重**：按原文 URL 去重（`news.url` 有 UNIQUE 约束），已存在的新闻不重复写入
 - **排序**：按发布时间倒序（`app/crud.py` 的 `NEWS_SOURCE_PRIORITY` 仍保留「东方财富优先」口径，
   库里历史残留的同花顺 / 新浪旧数据会排在其后；`source=xxx` 筛选时退化为纯时间倒序）
-- **落库**：抓到的新闻统一写入 `news` 表，页面与 API 均从库中读取
 - **抓取量**：每源单轮只请求 1 页/1 个接口，抓取量收敛到「保留条数 + 少量冗余」（约 20 条），不做多页连翻
 
 ## 抓取限流（防频繁 / 防超量）
@@ -468,9 +446,8 @@ TASK_DAILY_QUOTA=8
 
 | 路径 | 页面 |
 |------|------|
-| `/` `/home` | 新闻列表（支持搜索、来源筛选、分页） |
-| `/news/{news_id}` | 新闻详情 |
-| `/crawl` | 抓取控制台（手动触发 + 实时日志） |
+| `/` `/home` | 功能入口导航页 |
+| `/crawl` | 抓取控制台（财务数据抓取 + 域名补跑入口） |
 | `/market` | 市场行情（美股：纳斯达克100 / VIX / 美债） |
 | `/a-share` | 股市行情（上证指数 / 科创50 今年以来曲线） |
 | `/macro` | 宏观热度 |
@@ -481,16 +458,9 @@ TASK_DAILY_QUOTA=8
 | `/login` | 登录 |
 | `/health` | 健康检查 |
 
-新闻列表默认**只展示当日新闻**（勾选框「仅看当日」默认开启）。取消勾选则回退为最近 24 小时。
-
-需要查阅导入的历史新闻时，用 `GET /api/news?all_history=true` 显式获取全量历史（不做时间过滤），可叠加 `source` / `include_keywords` 筛选。该参数不影响首页默认行为。
-
 ## 已知边界
 
-- 三个新闻源均依赖**非公开**接口，接口路径或字段变更时需同步调整 `app/crawlers/` 下相应文件中的接口常量与字段映射。
 - 市场行情依赖 Nasdaq / CBOE / 美国财政部 / FRED 等**境外接口**，抓取需服务器能访问外网；接口变更时需调整 `market_data.py`。
-- 接口返回的 `summary` / `digest` / `intro` 已包含正文要点，`fetch_news_detail()` 不再回源抓取详情，因此 `content` 字段存的是摘要而非全文。
-- 图片 URL 仅在内存链路中传递（`NewsItem.image_url`），未下载到本地，`image_path` 恒为 `NULL`。
 
 ## 温度计与趋势页的口径
 

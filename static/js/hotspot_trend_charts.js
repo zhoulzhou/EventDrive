@@ -142,8 +142,7 @@
         }
         box.innerHTML = rows.map(function (r) {
             var stage = r.stage ? '<span class="ht-stage">' + esc(r.stage) + "</span>" : "";
-            var meta = "涨停 <b>" + num(r.limit_up) + "</b> 家 · 最高 " + num(r.max_board)
-                + " 板 · 新闻 " + num(r.news_count) + " 篇";
+            var meta = "涨停 <b>" + num(r.limit_up) + "</b> 家 · 最高 " + num(r.max_board) + " 板";
             var sub = r.sector_text
                 ? '<div class="ht-latest-sub">细分：' + esc(r.sector_text) + "</div>"
                 : "";
@@ -240,7 +239,6 @@
                         + "<br/>涨停 <b>" + num(m.count) + "</b> 家 · 当日第 " + num(m.rank) + " 主线";
                     if (m.stage) html += " · " + esc(m.stage);
                     if (m.max_board) html += "<br/>最高 " + num(m.max_board) + " 板";
-                    if (m.news_count) html += " · 相关新闻 " + num(m.news_count) + " 篇";
                     if (m.group && m.group !== m.name) {
                         html += "<br/>所属主线：" + esc(m.group) + "（" + num(m.parent_count) + " 家涨停）";
                     }

@@ -1,5 +1,5 @@
 document.addEventListener('DOMContentLoaded', function() {
-    console.log('新闻抓取应用已加载');
+    console.log('市场总览应用已加载');
     
     const logoutBtn = document.getElementById('logoutBtn');
     if (logoutBtn) {

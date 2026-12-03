@@ -3,40 +3,6 @@ from typing import Optional, List
 from pydantic import BaseModel, ConfigDict
 
 
-class NewsBase(BaseModel):
-    title: str
-    content: Optional[str] = None
-    source: str
-    publish_time: datetime
-    url: str
-    author: Optional[str] = None
-    summary: Optional[str] = None
-    image_path: Optional[str] = None
-
-
-class NewsCreate(NewsBase):
-    pass
-
-
-class NewsUpdate(BaseModel):
-    title: Optional[str] = None
-    content: Optional[str] = None
-    source: Optional[str] = None
-    publish_time: Optional[datetime] = None
-    url: Optional[str] = None
-    author: Optional[str] = None
-    summary: Optional[str] = None
-    image_path: Optional[str] = None
-
-
-class News(NewsBase):
-    id: int
-    created_at: datetime
-    updated_at: datetime
-
-    model_config = ConfigDict(from_attributes=True)
-
-
 class MarketPriceBase(BaseModel):
     symbol: str
     name: str

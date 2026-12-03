@@ -49,58 +49,10 @@
     </div>
 </div>
 
-<div class="finance-crawl">
-    <h2>新闻抓取</h2>
-    <p class="form-hint">立即开始抓取所有来源的最新新闻</p>
-    <button id="startCrawlBtn" class="btn btn-primary" style="margin-bottom:1rem;">开始抓取</button>
-
-    <h2>抓取日志</h2>
-    <div id="crawlLogs" class="crawl-logs">
-        <div class="log-placeholder">点击"开始抓取"按钮启动抓取任务</div>
-    </div>
-</div>
 {% endblock %}
 
 {% block scripts %}
 <style>
-.crawl-logs {
-    max-height: 400px;
-    overflow-y: auto;
-    font-family: 'Courier New', monospace;
-    font-size: 13px;
-    line-height: 1.6;
-    background: #fafbfc;
-    border: 1px solid #eef1f4;
-    padding: 10px;
-    border-radius: 4px;
-}
-
-.log-placeholder {
-    color: #999;
-    text-align: center;
-    padding: 20px;
-}
-
-.log-item {
-    padding: 2px 0;
-    border-bottom: 1px solid #f0f2f5;
-}
-
-.log-item:last-child {
-    border-bottom: none;
-}
-
-.log-time {
-    color: #999;
-    margin-right: 10px;
-}
-
-.log-success { color: #16a34a; }
-.log-info { color: #2563eb; }
-.log-warning { color: #d97706; }
-.log-error { color: #dc2626; }
-.log-running { color: #7c3aed; }
-
 .finance-crawl {
     margin-top: 20px;
     background: #fff;
@@ -214,96 +166,6 @@
 .error-state h2 { font-size: 1rem; margin-bottom: 0.5rem; }
 </style>
 <script>
-let isCrawling = false;
-
-async function loadStatus() {
-    try {
-        const response = await fetchWithAuth('/api/crawl/status');
-        const data = await response.json();
-        updateStatus(data);
-        updateLogs(data.logs || []);
-    } catch (error) {
-        console.error('加载状态失败:', error);
-    }
-}
-
-function getLogClass(message) {
-    if (message.includes('❌') || message.includes('错误')) return 'log-error';
-    if (message.includes('✅') || message.includes('完成')) return 'log-success';
-    if (message.includes('🚀') || message.includes('开始')) return 'log-running';
-    if (message.includes('🕐')) return 'log-running';
-    if (message.includes('📰') || message.includes('---')) return 'log-running';
-    if (message.includes('⏭️')) return 'log-warning';
-    return 'log-info';
-}
-
-function updateLogs(logs) {
-    const container = document.getElementById('crawlLogs');
-    
-    if (!logs || logs.length === 0) {
-        if (container.querySelector('.log-placeholder')) return;
-        container.innerHTML = '<div class="log-placeholder">点击"开始抓取"按钮启动抓取任务</div>';
-        return;
-    }
-    
-    container.innerHTML = logs.map(log => {
-        const logClass = getLogClass(log.message);
-        return `<div class="log-item"><span class="log-time">[${log.time}]</span><span class="${logClass}">${log.message}</span></div>`;
-    }).join('');
-    
-    container.scrollTop = container.scrollHeight;
-}
-
-function updateStatus(data) {
-    isCrawling = data.is_running;
-
-    const btnEl = document.getElementById('startCrawlBtn');
-
-    if (isCrawling) {
-        btnEl.disabled = true;
-        btnEl.textContent = '抓取中...';
-    } else {
-        btnEl.disabled = false;
-        btnEl.textContent = '开始抓取';
-    }
-}
-
-async function startCrawl() {
-    if (isCrawling) return;
-
-    try {
-        const response = await fetchWithAuth('/api/crawl/trigger', {
-            method: 'POST'
-        });
-        const data = await response.json();
-
-        if (data.status === 'started' || data.status === 'already_running') {
-            pollStatus();
-        } else {
-            alert('启动抓取失败: ' + (data.message || '未知错误'));
-        }
-    } catch (error) {
-        alert('启动抓取失败: ' + error.message);
-    }
-}
-
-let pollInterval;
-
-function pollStatus() {
-    if (pollInterval) clearInterval(pollInterval);
-    
-    pollInterval = setInterval(async () => {
-        await loadStatus();
-        
-        if (!isCrawling) {
-            clearInterval(pollInterval);
-        }
-    }, 500);
-}
-
-document.getElementById('startCrawlBtn').addEventListener('click', startCrawl);
-loadStatus();
-
 // ===== 财务指标抓取/查询 =====
 const FIN_QUARTER_END = { 1: '03-31', 2: '06-30', 3: '09-30', 4: '12-31' };
 

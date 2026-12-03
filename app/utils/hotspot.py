@@ -15,7 +15,6 @@
     3. push2ex getTopicZBPool   炸板池（算封板率）
     4. push2   clist            行业 / 概念板块主力资金流
     5. push2   clist            个股主力资金流（流入 / 流出两端）
-    6. 库内 news                当日新闻（题材匹配 + 时间轴）
     7. 库内 stock_temp_indicators  成交额 / 市场宽度 / 综合温度
     8. 库内 market_prices       上证指数 / 科创50 收盘与涨跌幅
 
@@ -41,7 +40,7 @@ import json
 import logging
 import time
 from datetime import datetime, timedelta
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
@@ -209,41 +208,6 @@ SINA_CONCEPT_NOISE = frozenset({
     # 风格 / 财务统计标签（说的是「这是什么样的公司」，不是「今天炒什么」）
     "茅指数", "宁指数", "连续亏损", "预亏预减", "业绩预增", "高送转", "次新股", "破净股",
 })
-
-# 新闻标题里的题材命中：分组名之外的常见同义词（标题很少直接写"传媒"，
-# 而是写"短剧""AI 漫剧""影视"）。命中任一即计入该题材的新闻篇数。
-THEME_ALIASES: Dict[str, Tuple[str, ...]] = {
-    "传媒": ("短剧", "漫剧", "影视", "院线", "游戏", "出版", "广告", "IP", "内容", "文娱"),
-    "半导体": ("半导体", "芯片", "晶圆", "光刻", "存储", "封测", "制程", "算力芯片"),
-    "电子": ("PCB", "面板", "消费电子", "元器件", "被动元件", "MLCC"),
-    "计算机": ("软件", "信创", "数据要素", "AI应用", "智能体", "大模型", "算力"),
-    "通信": ("光模块", "CPO", "6G", "运营商", "光通信"),
-    "医药": ("创新药", "CRO", "CXO", "医疗器械", "中药", "疫苗", "减肥药", "医保"),
-    "白酒食品": ("白酒", "食品", "乳业", "调味品", "零食"),
-    "农业": ("种业", "生猪", "养殖", "粮食", "化肥", "农药"),
-    "零售消费": ("消费", "零售", "免税", "旅游", "酒店", "电商", "首发经济"),
-    "地产基建": ("地产", "楼市", "基建", "水泥", "城中村"),
-    "有色": ("黄金", "铜", "铝", "稀土", "锂", "白银", "钨"),
-    "煤炭石油": ("煤炭", "原油", "石油", "天然气", "油价"),
-    "化工": ("化工", "化纤", "农药", "涨价"),
-    "电力公用": ("电力", "核电", "水电", "绿电", "环保"),
-    "交运": ("航运", "港口", "航空", "物流", "运价"),
-    "金融": ("券商", "银行", "保险", "资本市场", "回购增持", "再贷款"),
-    "汽车": ("汽车", "整车", "零部件", "智驾", "智能驾驶"),
-    "机械": ("机器人", "人形机器人", "机床", "工程机械", "减速器"),
-    "军工": ("军工", "商业航天", "卫星", "无人机", "大飞机"),
-    "新能源": ("光伏", "储能", "锂电", "风电", "电网", "固态电池"),
-    "家电": ("家电", "白电", "以旧换新"),
-}
-
-# 「影响面大」的新闻关键词：时间轴只留这些，避免把 300 条快讯全铺上去
-BIG_NEWS_WORDS = (
-    "央行", "证监会", "国务院", "财政部", "发改委", "工信部", "监管", "政策", "会议",
-    "降准", "降息", "关税", "进出口", "CPI", "PPI", "PMI", "GDP", "社融", "汇率",
-    "美联储", "非农", "议息", "重磅", "出台", "印发", "部署", "签约", "投产",
-    "业绩", "财报", "涨价", "突破", "中标", "并购", "重组", "上市",
-)
-
 
 # ================================================================ 抓取
 
@@ -455,7 +419,7 @@ def _get(row, key: str, default=None):
     """取行字段，兼容云库 Row（row["x"]）与 SQLite ORM 实例（row.x）。
 
     本模块要同时跑在线上（云库）和本地（SQLite），两边的行对象接口不同：
-    直接写 row["title"] 在本地会抛 ``'News' object is not subscriptable``。
+    直接写 row["x"] 在本地 ORM 实例上会抛 ``not subscriptable``。
     """
     if row is None:
         return default
@@ -493,21 +457,6 @@ def _sector_group(sector: str) -> str:
             if sec.startswith(key) or key.startswith(sec):
                 return group
     return sec
-
-
-def _theme_aliases(group: str) -> Tuple[str, ...]:
-    return THEME_ALIASES.get(group, (group,))
-
-
-def _match_news_count(group: str, titles: Iterable[str]) -> int:
-    """标题命中该题材别名的篇数。一篇新闻可同时计入多个题材（这是特性不是 bug：
-    一条"AI 应用带动传媒涨停"的新闻，对传媒和计算机都是有效催化）。"""
-    words = _theme_aliases(group)
-    n = 0
-    for title in titles:
-        if any(w in title for w in words):
-            n += 1
-    return n
 
 
 def _fmt_time(hmmss) -> str:
@@ -634,7 +583,7 @@ def _reading(indicators: Dict[str, Any], key: str) -> Optional[float]:
     return _f(_get(indicators.get(key), "value"))
 
 
-def _build_themes(zt_items: List[Dict[str, Any]], titles: List[str],
+def _build_themes(zt_items: List[Dict[str, Any]],
                   prev_theme_names: Dict[str, int]) -> List[Dict[str, Any]]:
     """B 区块：今日主线。
 
@@ -672,7 +621,6 @@ def _build_themes(zt_items: List[Dict[str, Any]], titles: List[str],
         if bucket["count"] < 3:
             continue
         sectors = sorted(bucket["sectors"].items(), key=lambda kv: (-kv[1], kv[0]))
-        news_count = _match_news_count(bucket["name"], titles)
         prev_days = prev_theme_names.get(bucket["name"], 0)
         bucket["stocks"].sort(key=lambda s: (-s["board"], -(s["seal_fund_yi"] or 0)))
         themes.append({
@@ -682,12 +630,11 @@ def _build_themes(zt_items: List[Dict[str, Any]], titles: List[str],
             "limit_up": bucket["count"],
             "max_board": bucket["max_board"],
             "seal_fund_yi": round(bucket["seal_fund"] / 1e8, 1),
-            "news_count": news_count,
             "sectors": [{"name": n, "count": c} for n, c in sectors[:3]],
             "lead_stocks": bucket["stocks"][:6],
         })
 
-    themes.sort(key=lambda t: (-t["limit_up"], -t["max_board"], -t["news_count"]))
+    themes.sort(key=lambda t: (-t["limit_up"], -t["max_board"]))
     if not themes:
         return []
     # 相对阈值：只有「跟第一名差不太多」的方向才算同一天的主线。
@@ -848,42 +795,6 @@ def _build_stocks(inflow: List[Dict[str, Any]], outflow: List[Dict[str, Any]],
     }
 
 
-def _build_timeline(news_rows: List[Any]) -> List[Dict[str, Any]]:
-    """E 区块：今日大事。只留标题里带「影响面」关键词的，最多 8 条。"""
-    picked: List[Dict[str, Any]] = []
-    for row in news_rows:
-        title = _get(row, "title") or ""
-        if not title:
-            continue
-        hit = next((w for w in BIG_NEWS_WORDS if w in title), None)
-        if not hit:
-            continue
-        publish = _get(row, "publish_time")
-        picked.append({
-            "title": title,
-            "url": _get(row, "url"),
-            "time": publish.strftime("%H:%M") if hasattr(publish, "strftime") else "",
-            "sort": publish.timestamp() if hasattr(publish, "timestamp") else 0,
-            "tag": _news_tag(title),
-        })
-    picked.sort(key=lambda x: -x["sort"])
-    for item in picked:
-        item.pop("sort", None)
-    return picked[:8]
-
-
-def _news_tag(title: str) -> str:
-    """新闻分类标签（纯关键词，不做语义判断）。"""
-    if any(w in title for w in ("央行", "证监会", "国务院", "财政部", "发改委", "监管",
-                                "政策", "降准", "降息", "关税")):
-        return "政策"
-    if any(w in title for w in ("资金", "净流入", "ETF", "北向", "两融", "回购")):
-        return "资金"
-    if any(w in title for w in ("CPI", "PPI", "PMI", "GDP", "社融", "非农", "美联储")):
-        return "数据"
-    return "产业"
-
-
 def _verdict(tone: Dict[str, Any], themes: List[Dict[str, Any]]) -> str:
     """一句话结论：量能 + 宽度 + 主线 + 高度，四个事实拼成一句，不做预测。"""
     limit = tone["limit"]
@@ -938,7 +849,7 @@ def build_daily_payload(db, market_date: Optional[str] = None,
     Args:
         market_date: 目标交易日 YYYY-MM-DD，为空取今天。
                      非交易日会自动被涨停池的 ``qdate`` 校正回最近交易日。
-        keep_db_payload: 是否读库内（新闻 / 指标 / 指数 / 昨日日报）。
+        keep_db_payload: 是否读库内（指标 / 指数 / 昨日日报）。
                      关掉可以只测抓取链路。
     """
     target = market_date or datetime.now().strftime("%Y-%m-%d")
@@ -1016,19 +927,10 @@ def build_daily_payload(db, market_date: Optional[str] = None,
             gaps.append(str(exc))
 
     # ---- 3. 库内数据
-    titles: List[str] = []
-    news_rows: List[Any] = []
     prev_theme_names: Dict[str, int] = {}
     prev_zt_total: Optional[int] = None
 
     if keep_db_payload:
-        try:
-            news_rows = crud.get_news_list(db, skip=0, limit=300, today_only=True) or []
-            titles = [_get(r, "title") or "" for r in news_rows]
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("热点：读当日新闻失败 %s", exc)
-            gaps.append("当日新闻读取失败")
-
         # 昨日涨停家数：晋级率的分母。取行情表最近两个交易日，避开「自己算节假日」
         try:
             history = crud.get_market_history(db, "SH000001") or []
@@ -1054,10 +956,9 @@ def build_daily_payload(db, market_date: Optional[str] = None,
     # ---- 4. 聚合
     tone = _build_tone(db, real_date, pools["zt"], pools["dt"], pools["zb"],
                        prev_zt_total, with_db=keep_db_payload)
-    themes = _build_themes(pools["zt"]["items"], titles, prev_theme_names)
+    themes = _build_themes(pools["zt"]["items"], prev_theme_names)
     boards = _build_boards(industry, concepts)
     stocks = _build_stocks(stock_in, stock_out, pools["zt"]["items"])
-    timeline = _build_timeline(news_rows)
 
     payload: Dict[str, Any] = {
         "market_date": real_date,
@@ -1067,7 +968,6 @@ def build_daily_payload(db, market_date: Optional[str] = None,
         "themes": themes,
         "boards": boards,
         "stocks": stocks,
-        "timeline": timeline,
         # 资金块的实际来源：页面要显示它 —— 东财是「主力净额」，新浪板块是
         # 「全部成交净额」，两者绝对值不可比，不标出来会让人误以为是同一口径。
         "fund_source": fund_source,

@@ -5,8 +5,7 @@ from datetime import datetime
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from app.database import SessionLocal
-from app import crud, schemas
-from app.crawlers import EastmoneyDepthCrawler, NewsItem
+from app import crud
 from app.crawlers.market_data import refresh_market_data
 from app.utils.anti_crawl import (
     check_task_allowed, mark_task_started, mark_task_finished,
@@ -29,8 +28,6 @@ SESSION_CLOSE = "close"       # 16:00 收盘轮
 scheduler = AsyncIOScheduler()
 
 crawl_progress_callback: Optional[Callable] = None
-
-CONCURRENT_CRAWLERS = 2
 
 
 def _write_crawl_log(task: str, session: str, source: str = None,
@@ -73,84 +70,6 @@ def log_crawl(message: str):
             crawl_progress_callback(message)
         except Exception:
             pass
-
-
-async def _db_execute(func, *args, **kwargs):
-    return await asyncio.to_thread(func, *args, **kwargs)
-
-
-async def process_news_item(news_item: NewsItem):
-    return schemas.NewsCreate(
-        title=news_item.title,
-        content=news_item.content,
-        source=news_item.source,
-        publish_time=news_item.publish_time,
-        url=news_item.url,
-        author=news_item.author,
-        summary=news_item.summary,
-        image_path=None
-    )
-
-
-async def crawl_single_source(crawler_class) -> Tuple[int, List[Dict[str, Any]]]:
-    db = SessionLocal()
-    saved_news = []
-    saved_count = 0
-    source_name = crawler_class.__name__
-    try:
-        crawler = crawler_class()
-        source_name = crawler.source_name
-        log_crawl(f"开始抓取: {source_name}")
-
-        news_items = await crawler.crawl()
-        log_crawl(f"[{source_name}] 获取到 {len(news_items)} 条新闻，准备保存...")
-
-        # 2026-11-25 优化：旧实现对每条新闻做「一次查重点查 + 一次单行写」，
-        # 20~25 条就是 40~50 次云库往返。改为一次 in.(...) 批量取回已存在 URL，
-        # 内存 diff 后新新闻一次批量 upsert；同批内重复 URL 也一并跳过，
-        # 与逐条落库再查重的语义一致。
-        existing = await _db_execute(
-            crud.existing_news_urls, db, [it.url for it in news_items])
-        seen = set(existing)
-        pending = []
-        for idx, news_item in enumerate(news_items):
-            log_crawl(f"[{source_name}] 处理第 {idx+1}/{len(news_items)} 条: {news_item.title[:30]}...")
-            if news_item.url in seen:
-                log_crawl(f"[{source_name}] 已存在，跳过")
-                continue
-            seen.add(news_item.url)
-            pending.append((news_item, await process_news_item(news_item)))
-
-        if pending:
-            await _db_execute(crud.create_news_batch, db, [item for _, item in pending])
-            for news_item, _ in pending:
-                saved_count += 1
-                saved_news.append({
-                    "title": news_item.title,
-                    "url": news_item.url,
-                    "publish_time": news_item.publish_time.isoformat() if news_item.publish_time else "",
-                    "source": news_item.source,
-                    "summary": news_item.summary,
-                    "content": news_item.content,
-                    "news_type": getattr(news_item, 'news_type', None)
-                })
-                log_crawl(f"[{source_name}] 保存成功 (累计: {saved_count})")
-
-        log_crawl(f"{source_name} 抓取完成: 保存 {saved_count} 条")
-        return saved_count, saved_news
-
-    except Exception as e:
-        log_crawl(f"{source_name} 抓取出错: {str(e)}")
-        logger.error(f"!!! {source_name} 抓取出错: {e}", exc_info=True)
-        return 0, []
-    finally:
-        db.close()
-
-
-async def crawl_with_semaphore(sem: asyncio.Semaphore, crawler_class) -> Tuple[str, int, List[Dict[str, Any]]]:
-    async with sem:
-        count, news = await crawl_single_source(crawler_class)
-        return crawler_class.__name__, count, news
 
 
 async def crawl_market_data(session: str = "manual"):
@@ -418,8 +337,7 @@ async def refresh_hotspot(session: str = "manual"):
     **依赖前置域**，顺序不能提前：
       · stock_temp —— 成交额、市场宽度、综合温度（定调条）
       · a_share    —— 上证 / 科创50 当日收盘（定调条）
-      · news       —— 当日新闻（题材匹配 + 时间轴）
-    这三者任一没跑完，生成出来的日报就会有空洞。所以它排在 close_session
+    这两者任一没跑完，生成出来的日报就会有空洞。所以它排在 close_session
     的最后一步（stock_temp 独占跑完之后），而不是和快域一起并发。
 
     抓取侧成本很低（7 次 HTTP，约 8~15 秒），失败时按域记 failed，不影响其它域。
@@ -534,75 +452,6 @@ async def refresh_hotspot_llm(session: str = "manual", force: bool = False) -> d
     return result
 
 
-async def full_crawl(session: str = "manual"):
-    """抓取新闻。
-
-    Args:
-        session: 轮次标识 —— morning(10:00) / close(16:00) / manual(手动触发)，
-            写入 crawl_logs 便于区分「盘前」与「收盘」两轮。
-    """
-    # 防重入：定时任务与页面手动触发可能撞在一起，重复打同一批来源
-    if not check_task_allowed("news_crawl"):
-        log_crawl("新闻抓取：正在运行中，跳过本次触发（防重入）")
-        return
-
-    log_crawl("=" * 50)
-    log_crawl(f"开始执行新闻抓取任务... (轮次: {session})")
-    log_crawl("=" * 50)
-    mark_task_started("news_crawl")
-    start_time = datetime.now()
-
-    # 新闻源只保留东方财富（2026-10-24 用户要求下线同花顺、新浪财经两个源）。
-    # 保留 list + 并发结构：将来加回源只需在此追加类，编排无需改动。
-    news_sources = [EastmoneyDepthCrawler]
-    sem = asyncio.Semaphore(CONCURRENT_CRAWLERS)
-
-    log_crawl(f"并发抓取 {len(news_sources)} 个新闻源 (并发数: {CONCURRENT_CRAWLERS})")
-    tasks = [crawl_with_semaphore(sem, cls) for cls in news_sources]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-
-    source_results: Dict[str, Tuple[int, List[Dict[str, Any]]]] = {}
-    failed_sources: Dict[str, str] = {}
-    total_saved = 0
-    # 按位置对齐回新闻源：gather 结果顺序与 tasks 一致，据此才能知道
-    # 「是哪个源挂了」——只拿异常对象的话，落库时只能记一条无主的 failed。
-    for cls, r in zip(news_sources, results):
-        if isinstance(r, Exception):
-            logger.error(f"并发抓取出错: {type(r).__name__}: {r}", exc_info=r)
-            failed_sources[cls.__name__] = f"{type(r).__name__}: {r}"
-            continue
-        cls_name, count, news = r
-        source_results[cls_name] = (count, news)
-        total_saved += count
-
-    elapsed = int((datetime.now() - start_time).total_seconds())
-    for cls in news_sources:
-        saved, src_news = source_results.get(cls.__name__, (0, []))
-        # source_name 是类属性，直接取用，无需实例化
-        src_label = cls.source_name
-        if cls.__name__ in failed_sources:
-            # 抓取抛异常 → 写 failed（2026-10-26）。原先这里会落一条 empty，
-            # 把「源挂了」伪装成「今天没新新闻」，是排查时最容易骗人的一类假信号。
-            log_crawl(f"{src_label} 抓取失败: {failed_sources[cls.__name__]}")
-            _write_crawl_log(task="news", session=session, source=src_label,
-                             item_count=0, status="failed",
-                             error_message=failed_sources[cls.__name__][:500],
-                             duration=elapsed)
-            continue
-        if src_news:
-            log_crawl(f"{src_label} 抓取到 {len(src_news)} 条新新闻")
-        else:
-            log_crawl(f"{src_label} 没有新新闻")
-        _write_crawl_log(task="news", session=session, source=src_label,
-                         item_count=saved, duration=elapsed,
-                         status="ok" if saved else "empty")
-
-    mark_task_finished("news_crawl")
-    log_crawl("=" * 50)
-    log_crawl(f"所有任务完成! 保存: {total_saved} 条, 耗时: {elapsed}秒")
-    log_crawl("=" * 50)
-
-
 async def close_session():
     """北京时间 21:34 —— 收盘一轮：抓取宏观 / 龙虎榜 / A股指数行情 / 股市热度。
 
@@ -610,13 +459,11 @@ async def close_session():
     - 宏观 / 股票温度：更新最新值，历史表按日期追加
     因此「当日最终展示的数据」以本轮结果为准。
 
-    **不含新闻**（2026-10-24 用户要求）：新闻只在上午 09:15 由
-    `eventdrive-morning-news` 云函数抓一轮，收盘轮不再重复抓取。
-    新闻域仍保留在 `/api/crawl/daily-refresh?domains=news` 的补跑入口里，
-    需要时可手动补。
+    **不含新闻**（2026-12-03 下线）：东方财富新闻抓取与 news 表已整体删除，
+    新闻功能不再存在。
 
-    **不含市场行情**（2026-10-31 用户要求）：纳斯达克100 / VIX / 美债也挪到
-    上午 09:15 那轮（`?domains=news,market`）。21:34 = 美东 09:34，美股当日刚开盘，
+    **不含市场行情**（2026-10-31 用户要求）：纳斯达克100 / VIX / 美债只在
+    上午 09:15 那轮（`?domains=market`）抓。21:34 = 美东 09:34，美股当日刚开盘，
     此刻抓到的仍是**上一交易日**收盘 —— 和早上 9:15（美东前一天 21:15，已收盘）
     拿到的是同一份数据，晚上再跑一遍纯属重复。行情域仍可用
     `?domains=market` 或 `POST /api/market/refresh` 手动补。
@@ -626,7 +473,7 @@ async def close_session():
 
     """
     log_crawl("#" * 50)
-    log_crawl("### 收盘轮次 21:34：宏观 / 龙虎榜 / A股指数 / 股市热度（不含新闻/行情） ###")
+    log_crawl("### 收盘轮次 21:34：宏观 / 龙虎榜 / A股指数 / 股市热度（不含行情） ###")
     log_crawl("#" * 50)
     t0 = datetime.now()
 
@@ -667,7 +514,7 @@ async def close_session():
             _write_crawl_log(task="stock_temp", session=SESSION_CLOSE, source="股票温度",
                              item_count=0, status="failed", error_message=str(r)[:500])
 
-    # 今日热点**最后跑**：它要读 stock_temp / a_share 的当日结果与当日新闻，
+    # 今日热点**最后跑**：它要读 stock_temp / a_share 的当日结果，
     # 抢在前面跑会拿到旧值（定调条写着昨天的成交额）。自身只 7 次 HTTP，
     # 8~15 秒，放在 stock_temp 之后不会拖累整轮。
     # 日报落库后 refresh_hotspot() 内会再串行跑一次 AI 归因（两轮约 13~20 秒），

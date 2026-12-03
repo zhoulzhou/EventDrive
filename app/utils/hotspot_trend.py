@@ -160,7 +160,6 @@ def build_trend(reports: List[Dict[str, Any]]) -> Dict[str, Any]:
                 "rank": rank,
                 "stage": stage,
                 "max_board": _int(theme.get("max_board")),
-                "news_count": _int(theme.get("news_count")),
                 "sector_text": sector_text,
                 "group": name,
                 "parent_count": limit_up,
@@ -177,7 +176,6 @@ def build_trend(reports: List[Dict[str, Any]]) -> Dict[str, Any]:
                     "limit_up": limit_up,
                     "max_board": point["max_board"],
                     "stage": stage,
-                    "news_count": point["news_count"],
                     "sector_text": sector_text,
                 })
 
@@ -197,7 +195,6 @@ def build_trend(reports: List[Dict[str, Any]]) -> Dict[str, Any]:
                     "rank": rank,
                     "stage": stage,
                     "max_board": point["max_board"],
-                    "news_count": point["news_count"],
                     "sector_text": sector_text,
                     "group": name,
                     "parent_count": limit_up,

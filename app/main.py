@@ -16,7 +16,7 @@ from starlette.requests import Request
 
 from app.config import settings
 from app.database import engine, Base, ensure_schema_compatibility
-from app.api import (news, crawl, login, market, finance, valuation,
+from app.api import (crawl, login, market, finance, valuation,
                      macro, stock_temp, lhb, a_share, hotspot)
 from app.api.login import is_logged_in
 
@@ -249,7 +249,6 @@ app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)
 
 app.mount("/static", _CachedStaticFiles(directory=str(static_dir)), name="static")
 
-app.include_router(news.router, prefix="/api", tags=["news"])
 app.include_router(crawl.router, prefix="/api", tags=["crawl"])
 app.include_router(login.router, prefix="/api", tags=["login"])
 app.include_router(market.router, prefix="/api", tags=["market"])
@@ -320,13 +319,6 @@ async def home(request: Request):
 @app.get("/login")
 async def login_page(request: Request):
     return render_template("login.html", {"request": request})
-
-
-@app.get("/news/{news_id}")
-async def news_detail(request: Request, news_id: int):
-    if not is_logged_in(request):
-        return RedirectResponse(url="/login")
-    return render_template("news_detail.html", {"request": request, "news_id": news_id})
 
 
 @app.get("/crawl")

@@ -6,7 +6,6 @@
      .th-tone             A 今日定调（六个数字 + 一句话）
      .th-themes           B 今日主线（卡片）
      .th-split            C 热股三榜 + D 资金地图（2:1）
-     .th-timeline         E 今日大事
    ⚠ 正文与说明**不加 max-width**（用户要求文字顶满再换行）。
    涨跌配色按 A 股惯例：涨红跌绿。
    ========================================================================== */
@@ -395,52 +394,6 @@
     color: #9aa0ab;
     line-height: 1.6;
     margin-top: 8px;
-}
-
-/* ------------------------------------------------------------ E 时间轴 */
-.th-timeline {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-}
-
-.th-news-item {
-    display: flex;
-    align-items: baseline;
-    gap: 10px;
-    font-size: 0.86rem;
-    line-height: 1.6;
-}
-
-.th-news-time {
-    color: #9aa0ab;
-    font-variant-numeric: tabular-nums;
-    font-size: 0.78rem;
-    flex-shrink: 0;
-    width: 42px;
-}
-
-.th-news-tag {
-    font-size: 0.7rem;
-    padding: 1px 6px;
-    border-radius: 4px;
-    flex-shrink: 0;
-    white-space: nowrap;
-}
-
-.tag-policy { color: #9b2c2c; background: #fdeaea; }
-.tag-fund { color: #0969a8; background: #e8f4fd; }
-.tag-data { color: #166534; background: #eaf6ee; }
-.tag-industry { color: #5b6272; background: #f3f4f6; }
-
-.th-news-item a {
-    color: #2c3140;
-    text-decoration: none;
-}
-
-.th-news-item a:hover {
-    color: #667eea;
-    text-decoration: underline;
 }
 
 /* ------------------------------------------------------------ 空态与提示 */

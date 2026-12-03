@@ -7,8 +7,6 @@ from fastapi import APIRouter, Depends
 
 from app.scheduler import (
     _write_crawl_log,
-    full_crawl,
-    set_crawl_progress_callback,
     close_session,
     crawl_market_data,
     refresh_macro_indicators,
@@ -25,143 +23,27 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-crawl_status: Dict[str, any] = {
-    "is_running": False,
-    "last_run": None,
-    "current_source": None,
-    "current_step": None,
-    "steps": [],
-    "logs": []
-}
-crawl_task = None
-
-
-def crawl_log_handler(message: str):
-    import datetime
-    crawl_status["logs"].append({
-        "time": datetime.datetime.now().strftime("%H:%M:%S"),
-        "message": message
-    })
-    if len(crawl_status["logs"]) > 50:
-        crawl_status["logs"] = crawl_status["logs"][-50:]
-
-
-@router.post("/crawl/trigger")
-async def trigger_crawl():
-    global crawl_task
-    logger.info("📢 收到手动抓取请求")
-
-    if crawl_status["is_running"]:
-        logger.warning("抓取任务已在进行中，拒绝新请求")
-        return {"status": "already_running", "message": "Crawl is already in progress"}
-
-    crawl_status["is_running"] = True
-    crawl_status["current_source"] = None
-    crawl_status["current_step"] = "正在初始化..."
-    crawl_status["steps"] = []
-    crawl_status["logs"] = []
-    crawl_log_handler("🚀 开始抓取任务...")
-
-    set_crawl_progress_callback(crawl_log_handler)
-
-    async def run_crawl():
-        try:
-            crawl_log_handler("🕐 抓取任务开始执行...")
-            crawl_status["current_step"] = "正在抓取各新闻源..."
-            await full_crawl()
-            crawl_log_handler("✨ 抓取任务执行完毕")
-            crawl_status["current_step"] = "抓取完成"
-        except Exception as e:
-            crawl_log_handler(f"❌ 抓取出错: {str(e)}")
-            logger.error(f"❌ 抓取任务执行出错: {e}", exc_info=True)
-        finally:
-            crawl_status["is_running"] = False
-            crawl_status["current_source"] = None
-            import datetime
-            crawl_status["last_run"] = datetime.datetime.now().isoformat()
-            logger.info(f"📅 最后抓取时间: {crawl_status['last_run']}")
-
-    crawl_task = asyncio.create_task(run_crawl())
-
-    logger.info("🚀 抓取任务已启动")
-    crawl_log_handler("🚀 抓取任务已启动")
-    return {"status": "started", "message": "Crawl has been triggered"}
-
-
-@router.get("/crawl/status")
-def get_crawl_status(auth: bool = Depends(require_auth)):
-    response = {
-        "is_running": crawl_status["is_running"],
-        "last_run": crawl_status["last_run"],
-        "current_source": crawl_status.get("current_source"),
-        "current_step": crawl_status.get("current_step"),
-        "steps": crawl_status.get("steps", []),
-        "logs": crawl_status.get("logs", [])
-    }
-    return response
-
-
-# ======================================================================
-# 外部调度入口（供平台定时任务调用）
-# ======================================================================
-# 定时抓取：**仅北京时间 16:00 一轮**，抓取除财务外的所有页面数据。
-#
-# 背景：APScheduler 内嵌在 Web 进程里，而云沙箱会缩容/回收进程 ——
-# job 只在进程启动那一刻算出 next_run_time，进程被回收后定时点不会补跑，
-# 导致「/health 显示 scheduler_running=true 但定时任务从不执行」。
-# 因此改为由**外部定时任务**（平台 automation）主动调本接口点火。
-#
-# 关键约束：云沙箱反向代理硬超时 60 秒，而一轮完整抓取要数分钟
-# （legulegu 串行 6s 间隔，单域就要 6~7 分钟）。所以这里必须
-# **点火后台线程后立即返回**，绝不能同步等待。
-#
-# 财务指标**不在**自动抓取范围内：按股票代码逐只查询、耗时且低频，
-# 改为在财务页面手动抓取（POST /api/finance/fetch）。
-
-# 并发控制：**按域加锁**，而不是整轮一把大锁。
-#
-# 2026-10-24 改：原先是一把全局锁，一次只允许跑一轮。结果是「股市热度」这个
-# 单域 6~7 分钟（被 legulegu 限流时可达 15 分钟以上）的慢域一旦超时，
-# 云端想单独补跑其余域也会被 409 挡回去 —— 一个慢域拖垮整轮。
-# 现在改成记录「正在跑的域集合」，只要**域不重叠**就允许并行点火：
-# 慢域（stock_temp）跑它的，快域（news/market/macro）跑自己的。
-#
-# 注意 `running` 字段仍表示「是否有任意一轮在跑」，保持 /daily-status 的既有语义。
-_daily_refresh_lock = threading.Lock()
-_running_domains: set = set()
-_daily_refresh_state = {
-    "running": False,
-    "started_at": None,
-    "finished_at": None,
-    "result": None,
-    "error": None,
-    "domains": [],          # 正在跑的域（便于排查「卡在哪个域」）
-}
-
-# 收盘轮（close_session）实际抓取的域。**不含 news**：新闻只在上午 09:15
-# 由 eventdrive-morning-news 云函数抓一轮（2026-10-24 用户要求），
-# 收盘轮不再重复抓，省掉一次完整的东财新闻翻页。
+# 收盘轮（close_session）实际抓取的域。新闻域已于 2026-12-03 整体下线
+# （东方财富抓取与 news 表全删），不再有任何 news 入口。
 #
 # **不含 market**（2026-10-31 用户要求）：市场行情（美股指数 / VIX / 美债）
-# 也挪到上午 09:15 那轮抓（`?domains=news,market`）。原因是晚上的 21:34
-# = 美东 09:34，美股当天刚开盘，拿到的还是**上一交易日**收盘，与早上 9:15
-# （美东前一天 21:15，早已收盘）拿到的是同一份数据 —— 晚上再抓一遍纯粹重复。
+# 只在上午 09:15 那轮抓（`?domains=market`）。晚上的 21:34 = 美东 09:34，
+# 美股当天刚开盘，拿到的还是**上一交易日**收盘，与早上 9:15 拿到的是同一份数据。
 # 行情域仍保留在 _DOMAIN_TASKS 里，`?domains=market` 可随时手动补跑。
 #
 # **含 a_share**（2026-11-02 新增）：A 股指数行情（上证指数 / 科创50）只在收盘轮抓 ——
 # A 股 15:00 收盘，21:34 拿到的是当日最终收盘；早上 9:15 那轮当天还没开盘，抓了也是前一日。
 #
-# **含 hotspot**（2026-11-02 新增）：今日热点日报。它**依赖** stock_temp / a_share /
-# news 的当日结果，所以在 close_session 里排最后一步串行执行（见 scheduler.close_session），
+# **含 hotspot**（2026-11-02 新增）：今日热点日报。它**依赖** stock_temp / a_share
+# 的当日结果，所以在 close_session 里排最后一步串行执行（见 scheduler.close_session），
 # 不要把它挪进并发的快域组，否则定调条会读到昨天的成交额与指数。
 #
 # theme_capital 已于 2026-11-27 下线（页面与抓取链路一并删除）。
 CLOSE_DOMAINS = ("macro", "lhb", "a_share", "stock_temp", "hotspot")
-# 可单独补跑的域集合（含 news / market —— 这两域由上午那轮负责，失败时手动补；
+# 可单独补跑的域集合（含 market —— 由上午那轮负责，失败时手动补；
 # hotspot_llm 是收盘轮里紧跟日报的串行步骤，整轮已包含，但也可以单独补一次解读）。
 # 故意**不放进 CLOSE_DOMAINS**：它不是与其它域并发的一格，而是 hotspot 内部的第二步。
-# 放进去会让「显式传全量 domains」的判断和云函数 NEED 的语义都变复杂，且无收益。
-ALL_DOMAINS = ("news", "market", "hotspot_llm") + CLOSE_DOMAINS
+ALL_DOMAINS = ("market", "hotspot_llm") + CLOSE_DOMAINS
 
 # 单个数据域的补跑入口：key -> 协程工厂。
 # 为什么需要它：close_session 里各域并发，其中 legulegu 串行 6s 间隔，
@@ -169,7 +51,6 @@ ALL_DOMAINS = ("news", "market", "hotspot_llm") + CLOSE_DOMAINS
 # 会被打断（实测 10-19 丢了 stock_temp）。让外部定时任务能**按域单独补跑**，
 # 就不必因为某个慢域失败而重跑全部。
 _DOMAIN_TASKS = {
-    "news": lambda: full_crawl(session="morning"),
     "market": lambda: crawl_market_data(session="close"),
     "macro": lambda: refresh_macro_indicators(session="close"),
     "lhb": lambda: refresh_lhb(session="close"),
@@ -187,7 +68,7 @@ def _kick_daily_refresh(session: str = "close", domains: Optional[List[str]] = N
     返回 False 表示**请求的域里有正在跑的**（与已跑任务冲突），调用方应稍后重试。
 
     domains 为 None 时跑整轮 close_session（宏观 + 龙虎榜 + A股指数 + 股市热度，
-    **不含新闻、不含市场行情** —— 这两个域在上午 09:15 那轮抓）；
+    **不含市场行情** —— 行情只在上午 09:15 那轮抓）；
     传入列表则只跑指定数据域。指定域之间是**并发**执行的（gather），
     因此拿 `macro,lhb` 这个组合时总耗时取决于最慢的那一个，
     而不是两者相加 —— 云端等待窗口很紧，这个差别很关键。
@@ -196,7 +77,7 @@ def _kick_daily_refresh(session: str = "close", domains: Optional[List[str]] = N
     以保留「快域并发 → 慢域独占」的编排（慢域与快域并发会被拖垮，见 close_session 注释）。
 
     域之间互不重叠时允许并行点火（见 _running_domains 的注释）：
-    stock_temp 在跑的同时，可以照常跑 news/market/macro。
+    stock_temp 在跑的同时，可以照常跑 market/macro。
     """
     targets: List[str] = list(CLOSE_DOMAINS) if domains is None else [
         d for d in domains if d in _DOMAIN_TASKS
@@ -308,16 +189,17 @@ async def trigger_daily_refresh(
 ):
     """外部定时任务入口：跑一轮收盘抓取（宏观 + 龙虎榜 + A股指数 + 股市热度）。
 
-    **不含新闻，也不含市场行情**：这两个域都在上午 09:15 那轮抓
-    （`?domains=news,market`）。晚上的 21:34 = 美东 09:34，美股刚开盘，
-    行情拿到的还是上一交易日收盘，与早上拿到的是同一份数据，重复抓没有意义。
-    收盘轮传空即跑 macro / lhb / stock_temp 三域。
+    **不含市场行情**：行情只在上午 09:15 那轮抓（`?domains=market`）。
+    晚上的 21:34 = 美东 09:34，美股刚开盘，行情拿到的还是上一交易日收盘，
+    与早上拿到的是同一份数据，重复抓没有意义。
+    收盘轮传空即跑 macro / lhb / a_share / stock_temp / hotspot 五域。
+    新闻域已于 2026-12-03 整体下线，不再是可选域。
 
     **立即返回、后台执行**：一轮完整抓取要数分钟，而云沙箱反代硬超时 60 秒，
     同步执行必然 504。落库由后台线程完成，稍后查 `/crawl/daily-status` 看进度。
 
     可选 `domains` 参数（逗号分隔）只跑指定数据域，用于补跑被中断的部分：
-    `news,market,macro,lhb,a_share,stock_temp,hotspot,hotspot_llm`
+    `market,macro,lhb,a_share,stock_temp,hotspot,hotspot_llm`
     （`hotspot` 会重抓日报并顺带串行生成 AI 归因；只补归因用 `hotspot_llm`）
 
     注意：**不含财务指标**，财务在页面手动抓取（`POST /api/finance/fetch`）。
@@ -359,7 +241,7 @@ def get_daily_refresh_status(auth: bool = Depends(require_auth)):
     """查询后台每日抓取的进度与结果。
 
     `close_domains` 顺带把「收盘轮整轮到底抓哪几个域」暴露出来 —— 定时任务的分工
-    （新闻/行情在早上，其余在 21:34）改过几次，线上排查时直接看这个字段，
+    （行情在早上，其余在 21:34）改过几次，线上排查时直接看这个字段，
     不用去翻源码猜某天那轮里有没有 market。`all_domains` 额外列出所有可单独
     补跑的域；`hotspot_llm` 不在 close_domains 里，因为它是 hotspot 内部的
     串行第二步，不是独立并发的一格。

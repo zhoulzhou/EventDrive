@@ -8,7 +8,6 @@
      llm_summary     →  A2 AI 盘面归因
      themes          →  B 今日主线
      stocks/boards   →  C 热股三榜、D 资金地图
-     timeline        →  E 今日大事
 
    AI 归因按交易日缓存在 payload.llm_summary 里（version>=2 才是新版），
    页面只读快照；只有「生成 / 重新生成」才调模型，配置状态来自同一响应的
@@ -189,7 +188,6 @@
                 + "<span>涨停 <b>" + theme.limit_up + "</b> 家</span>"
                 + "<span>最高 <b>" + theme.max_board + "</b> 板</span>"
                 + "<span>封单 <b>" + num(theme.seal_fund_yi, 1) + "</b> 亿</span>"
-                + "<span>相关新闻 <b>" + (theme.news_count || 0) + "</b> 篇</span>"
                 + "</div>"
                 + '<div class="th-chips">' + sectors + "</div>"
                 + (leads ? '<div class="th-leads">' + leads + "</div>" : "")
@@ -236,14 +234,13 @@
 
     function renderThemeRank(themes) {
         var sorted = (themes || []).slice().sort(function (a, b) {
-            return (b.news_count || 0) - (a.news_count || 0) || b.limit_up - a.limit_up;
+            return b.limit_up - a.limit_up;
         });
         if (!sorted.length) return '<div class="th-metric-sub">暂无数据</div>';
         return sorted.map(function (t) {
             return '<div class="th-row">'
                 + '<span class="th-row-name">' + esc(t.name) + "</span>"
-                + '<span class="th-row-val">' + (t.news_count || 0) + " 篇 · "
-                + t.limit_up + " 家涨停</span></div>";
+                + '<span class="th-row-val">' + t.limit_up + " 家涨停</span></div>";
         }).join("");
     }
 
@@ -313,28 +310,6 @@
             + "</div></div>";
     }
 
-    // ---------------------------------------------------------------- E 时间轴
-    var NEWS_TAG_CLASS = { "政策": "tag-policy", "资金": "tag-fund", "数据": "tag-data", "产业": "tag-industry" };
-
-    function renderTimeline(items) {
-        if (!items || !items.length) {
-            return '<div class="th-card"><div class="th-metric-sub">'
-                + "今天还没抓到符合「影响面大」的新闻（或新闻域今天未运行）。</div></div>";
-        }
-        return '<div class="th-card"><div class="th-timeline">'
-            + items.map(function (n) {
-                var tag = n.tag
-                    ? '<span class="th-news-tag ' + (NEWS_TAG_CLASS[n.tag] || "tag-industry") + '">' + esc(n.tag) + "</span>"
-                    : "";
-                var title = n.url
-                    ? '<a href="' + esc(n.url) + '" target="_blank" rel="noopener">' + esc(n.title) + "</a>"
-                    : esc(n.title);
-                return '<div class="th-news-item"><span class="th-news-time">' + esc(n.time || "")
-                    + "</span>" + tag + "<span>" + title + "</span></div>";
-            }).join("")
-            + "</div></div>";
-    }
-
     // ------------------------------------------------------------ A2 AI 解读
     function llmConfig() { return state.llm.config || {}; }
 
@@ -359,7 +334,7 @@
         if (s && !isV2(s)) {
             return '<div class="th-llm-empty"><b>解读已升级为「归因分析」。</b>'
                 + "旧版只是把定调数字换成句子，与页面上的规则总结重复。"
-                + "点右上角「升级解读」重新生成：读新闻标题、连板梯队、首次封板时间、炸板次数、资金地图与近 5 日档案，"
+                + "点右上角「升级解读」重新生成：读连板梯队、首次封板时间、炸板次数、资金地图与近 5 日档案，"
                 + "经两轮自检输出反常信号、带证据链与反证的归因假设、可证伪的验证清单。</div>";
         }
         if (isV2(s)) {
@@ -432,7 +407,7 @@
                 + "<br>配置好之后点「生成解读」，模型会读全量盘面证据做归因分析，而不是复述数字。</div>";
         }
         return '<div class="th-llm-empty">这一天的日报还没有 AI 归因分析。'
-            + "点「生成解读」：喂入新闻标题、连板梯队、首次封板时间、炸板次数、资金地图与近 5 日档案，"
+            + "点「生成解读」：喂入连板梯队、首次封板时间、炸板次数、资金地图与近 5 日档案，"
             + "经两轮自检输出反常信号、带证据链与反证的归因假设、可证伪的验证清单。"
             + "生成后按交易日缓存，收盘轮产出新日报时自动更新。</div>";
     }
@@ -606,7 +581,7 @@
         html += '<div class="th-section">' + renderTone(payload) + "</div>";
         html += '<div class="th-section"><div class="th-card th-llm" id="thLlm"></div></div>';
         html += '<div class="th-section"><div class="th-section-title">今日主线'
-            + "<em>涨停股所属行业聚簇 × 当日新闻命中 · 家数 ≥3 取前 3</em>"
+            + "<em>涨停股所属行业聚簇 · 家数 ≥3 取前 3</em>"
             + '<a class="th-trend-link" href="/hotspot-trend">看热点趋势 →</a></div>'
             + renderThemes(payload.themes) + "</div>";
         html += '<div class="th-section th-split">'
@@ -614,10 +589,6 @@
             + renderStocks(payload.stocks, payload.themes) + "</div>"
             + "<div>" + renderBoards(payload.boards, payload.fund_source) + "</div>"
             + "</div>";
-        html += '<div class="th-section"><div class="th-section-title">今日大事'
-            + "<em>只留影响面大的，最多 8 条</em></div>"
-            + renderTimeline(payload.timeline) + "</div>";
-
         $("thRoot").innerHTML = html;
         bindTabs();
         renderLlmCard();
