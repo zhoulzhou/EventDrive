@@ -16,6 +16,9 @@ ETF 份额每天收盘后由交易所披露，**份额增量 × 当日收盘价*
   变动的那几只），所以改池子必须挑一个非交易日、并重跑当日。
 - 金额 = Σ(份额_t − 份额_{t−1}) × 收盘价_t，单位亿元。用收盘价代替净值，
   宽基 ETF 折溢价通常 < 0.3%，量级上不影响结论。
+- **11 只必须齐全**：任何一只价格或份额缺失，该日直接跳过、不写库。宁可保留
+  旧值，也不写「只含 1 只」的部分合计（2026-12-06 排查发现 11-03~12-03 的
+  0.0x 亿元恰好等于 510180 单只贡献，说明那一轮只拿到了 1 只价格）。
 - 份额**折算/拆分**会让份额瞬间巨变（不是资金进出）。护栏：单只单日变动超过
   60% 直接判为折算并跳过该只当日贡献，计入 ``anomalies``，绝不写进合计。
 
@@ -37,6 +40,7 @@ ETF 份额每天收盘后由交易所披露，**份额增量 × 当日收盘价*
 from __future__ import annotations
 
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Tuple
@@ -202,36 +206,53 @@ def _tencent_code(code: str) -> str:
     return ("sh" if code.startswith("5") else "sz") + code
 
 
-def _fetch_price_one(code: str, since: str) -> Dict[str, float]:
-    resp = httpx.get(
-        TENCENT_KLINE_URL,
-        params={"param": f"{_tencent_code(code)},day,,,400,qfq"},
-        headers=_TX_HEADERS, timeout=15, follow_redirects=True,
-    )
-    resp.raise_for_status()
-    node = (resp.json() or {}).get("data", {}).get(_tencent_code(code)) or {}
-    rows = node.get("qfqday") or node.get("day") or []
-    out: Dict[str, float] = {}
-    for row in rows:
-        if not isinstance(row, (list, tuple)) or len(row) < 3:
-            continue
-        d = str(row[0])[:10]
-        if d < since:
-            continue
+def _fetch_price_one(code: str, since: str, retries: int = 3) -> Dict[str, float]:
+    """取单只 ETF 日线，带重试。
+
+    2026-12-06 排查发现：库内 11-03~12-03 的净流入逐日恰好等于 510180 单只
+    贡献，说明那一轮 11 只价格只成功 1 只；旧逻辑只要「不是全失败」就继续算，
+    把 510180 一只当成了全池合计。这里先重试，仍失败则整轮放弃。
+    """
+    last_exc: Optional[Exception] = None
+    for attempt in range(retries):
         try:
-            close = float(row[2])       # [date, open, close, high, low, volume]
-        except (TypeError, ValueError):
-            continue
-        if close > 0:
-            out[d] = close
-    return out
+            resp = httpx.get(
+                TENCENT_KLINE_URL,
+                params={"param": f"{_tencent_code(code)},day,,,400,qfq"},
+                headers=_TX_HEADERS, timeout=15, follow_redirects=True,
+            )
+            resp.raise_for_status()
+            node = (resp.json() or {}).get("data", {}).get(_tencent_code(code)) or {}
+            rows = node.get("qfqday") or node.get("day") or []
+            out: Dict[str, float] = {}
+            for row in rows:
+                if not isinstance(row, (list, tuple)) or len(row) < 3:
+                    continue
+                d = str(row[0])[:10]
+                if d < since:
+                    continue
+                try:
+                    close = float(row[2])       # [date, open, close, high, low, volume]
+                except (TypeError, ValueError):
+                    continue
+                if close > 0:
+                    out[d] = close
+            if out:
+                return out
+            last_exc = RuntimeError("返回空日线")
+        except Exception as exc:  # noqa: BLE001 —— 统一重试
+            last_exc = exc
+        if attempt < retries - 1:
+            time.sleep(1.5 * (attempt + 1))
+    raise last_exc or RuntimeError(f"ETF {code} 价格抓取失败")
 
 
 def fetch_prices(since: str) -> Tuple[Dict[str, Dict[str, float]], List[Dict[str, str]]]:
     """11 只 ETF 的日收盘（并发）。顺带充当交易日历：返回的日期就是真实交易日。"""
     prices: Dict[str, Dict[str, float]] = {}
     errors: List[Dict[str, str]] = []
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    # 并发降到 4：11 只同时打腾讯容易被限流，重试前先减少瞬时压力
+    with ThreadPoolExecutor(max_workers=4) as pool:
         futures = {pool.submit(_fetch_price_one, c, since): c for c in ALL_CODES}
         for fut in as_completed(futures):
             code = futures[fut]
@@ -268,6 +289,7 @@ def compute_flows(shares: Dict[str, Dict[str, float]],
     for d in days:
         total = 0.0
         used = 0
+        missing: List[str] = []
         for meta in BROAD_ETF_POOL:
             code = meta["code"]
             rows = seq.get(code) or []
@@ -279,18 +301,26 @@ def compute_flows(shares: Dict[str, Dict[str, float]],
                     prev = rows[i - 1][1] if i > 0 else None
                     break
             if cur is None or prev is None or prev <= 0:
+                missing.append(code)
                 continue
             close = (prices.get(code) or {}).get(d)
             if not close:
+                missing.append(code)
                 continue
             delta = cur - prev
             if abs(delta) / prev > SHARE_JUMP_LIMIT:
-                # 份额折算/拆分，不是申赎；跳过并留痕
+                # 份额折算/拆分，不是申赎；跳过并留痕（这是有意排除，不算缺数）
                 anomalies.append({"date": d, "code": code, "name": meta["name"],
                                   "jump": round(delta / prev * 100, 1)})
                 continue
             total += delta * close
             used += 1
+        if missing:
+            # 缺份额或价格时绝不写「部分样本合计」：11 只里只算 1 只的
+            # 0.26 亿元会伪装成真实净流入，比不更新更糟。
+            anomalies.append({"date": d, "code": "MISSING", "name": "份额/价格缺失",
+                              "missing": missing})
+            continue
         if used:
             flows.append({"date": d, "value": round(total / 1e8, 2), "codes": used})
     return flows, anomalies
@@ -315,8 +345,15 @@ def refresh_etf_flow(since: Optional[str] = None, force: bool = False,
 
         # 价格一次取满今年（腾讯 400 根够用），顺带当交易日历 —— 不猜节假日
         prices, price_errors = fetch_prices(since)
-        if not prices:
-            raise RuntimeError("全部 ETF 价格抓取失败，无法计算净流入")
+        missing_prices = [c for c in ALL_CODES if not prices.get(c)]
+        if missing_prices:
+            # 不能只判断「全失败」：11 只里只成功 1 只时，旧逻辑会拿这 1 只
+            # 当全池合计写入（2026-11-03~12-03 的 0.0x 亿元就是这样来的）。
+            raise RuntimeError(
+                f"ETF 价格缺失 {len(missing_prices)}/{len(ALL_CODES)} 只: "
+                + ",".join(missing_prices)
+                + f"；拒绝写入不完整合计（前 3 个错误: {price_errors[:3]}）"
+            )
         calendar = sorted({d for m in prices.values() for d in m})
         if not calendar:
             raise RuntimeError(f"{since} 之后没有交易日数据")
