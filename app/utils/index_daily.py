@@ -43,6 +43,7 @@ import httpx
 
 from app import crud, schemas
 from app.database import SessionLocal
+from app.utils import view_cache
 
 logger = logging.getLogger(__name__)
 
@@ -260,6 +261,11 @@ def refresh_a_share_index(since: Optional[str] = None,
 
         if not source_used:
             raise RuntimeError(last_error or "全部指数抓取失败")
+
+        if total_added:
+            # 与 etf_flow 同理：补历史缺口时最大日期不变，指纹不会变，
+            # 必须显式失效 a_share 产物，否则页面继续显示旧快照。
+            view_cache.invalidate_prefix("a_share")
 
         return {
             "since": since,

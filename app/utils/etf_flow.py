@@ -49,6 +49,7 @@ import httpx
 
 from app import crud, schemas
 from app.database import SessionLocal
+from app.utils import view_cache
 from app.utils.index_daily import ytd_start
 
 logger = logging.getLogger(__name__)
@@ -445,6 +446,11 @@ def refresh_etf_flow(since: Optional[str] = None, force: bool = False,
                 value=f["value"], date=f["date"],
             ))
         saved = crud.upsert_market_prices(db, rows) if rows else 0
+        if saved:
+            # a_share 产物指纹只取 market_prices 的**最大日期**：补历史缺口、
+            # 覆盖当日值都不会改变它，不主动失效的话页面会一直读旧快照
+            # （2026-12-06 修复净流入后 /api/a-share 仍返回 0.26 即此因）。
+            view_cache.invalidate_prefix("a_share")
         latest = flows[-1] if flows else None
         logger.info("宽基 ETF 净流入：%d 天，写入 %d 行，最新 %s",
                     len(flows), saved, latest)

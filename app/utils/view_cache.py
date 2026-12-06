@@ -251,6 +251,22 @@ def invalidate(view_key: Optional[str] = None) -> int:
     return _cdb.delete(T_VIEW, filters=filters, context="view_cache:invalidate")
 
 
+def invalidate_prefix(prefix: str) -> int:
+    """按前缀失效整组产物（如 ``a_share`` 会删掉 ``a_share`` 与 ``a_share:<since>``）。
+
+    为什么要前缀版：/api/a-share 的 view_key 带 since 后缀（``a_share:``、
+    ``a_share:2026-06-01``），``invalidate("a_share")`` 用的是 ``eq.`` 精确匹配，
+    删不到带后缀的行。而这类页面的指纹只取来源表**最大日期**，补历史缺口或
+    覆盖当日值都不改变最大日期 —— 不主动失效就会一直命中旧快照
+    （2026-12-06 修复宽基 ETF 净流入后页面仍显示旧值即此因）。
+    """
+    if not _cdb.cloud_db_configured() or not prefix:
+        return 0
+    invalidate_stamp_cache()
+    return _cdb.delete(T_VIEW, filters={"view_key": f"like.{prefix}*"},
+                       context="view_cache:invalidate_prefix")
+
+
 def flush() -> None:
     """刷新任务结束时兼容调用：只清指纹短缓存，不删云库产物行。
 
